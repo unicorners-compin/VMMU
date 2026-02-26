@@ -18,6 +18,19 @@ struct fc_runtime_client {
     uint32_t req_seq;
     uint32_t timeout_ms;
     uint16_t session_id;
+    uint64_t stat_retry;
+    uint64_t stat_timeout_err;
+    uint64_t stat_retx_fast;
+    uint64_t stat_retx_recover;
+    uint64_t stat_recover_round;
+};
+
+struct fc_runtime_client_stats {
+    uint64_t retry;
+    uint64_t timeout_err;
+    uint64_t retx_fast;
+    uint64_t retx_recover;
+    uint64_t recover_round;
 };
 
 struct fc_runtime_remote_mem {
@@ -71,5 +84,8 @@ int fc_runtime_client_read(struct fc_runtime_client *c,
 
 int fc_runtime_client_free(struct fc_runtime_client *c,
                            const struct fc_runtime_remote_mem *mem);
+
+void fc_runtime_client_get_stats(const struct fc_runtime_client *c,
+                                 struct fc_runtime_client_stats *out);
 
 #endif

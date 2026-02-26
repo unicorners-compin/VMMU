@@ -111,7 +111,11 @@ static int runtime_exchange_retry(struct fc_runtime_client *c,
         err = runtime_exchange(c, req_h, req_data, resp_h, resp_data, expect_resp);
         if (err >= 0)
             return err;
+        if (i < max_retry && c)
+            c->stat_retry++;
     }
+    if (c)
+        c->stat_timeout_err++;
     return err;
 }
 
@@ -383,6 +387,7 @@ int fc_runtime_client_remote_write(struct fc_runtime_client *c,
                     for (miss = sack.cumulative_ack; miss <= highest; miss++) {
                         if (sack_contains_chunk(&sack, miss))
                             continue;
+                        c->stat_retx_fast++;
                         err = send_write_chunk(c, mem, src, len, total_chunks, win, miss, 1, &resp, ack_payload, &got_ack);
                         if (err != FC_RUNTIME_OK) {
                             free(acked);
@@ -411,9 +416,11 @@ int fc_runtime_client_remote_write(struct fc_runtime_client *c,
 
     while (!all_chunks_acked(acked, total_chunks) && recover_round < FC_RUNTIME_RECOVERY_MAX_ROUNDS) {
         recover_round++;
+        c->stat_recover_round++;
         for (i = 0; i < total_chunks; i++) {
             if (acked[i])
                 continue;
+            c->stat_retx_recover++;
             err = send_write_chunk(c, mem, src, len, total_chunks, win, i, 1, &resp, ack_payload, &got_ack);
             if (err != FC_RUNTIME_OK) {
                 free(acked);
@@ -522,4 +529,17 @@ int fc_runtime_client_free(struct fc_runtime_client *c,
                            const struct fc_runtime_remote_mem *mem)
 {
     return fc_runtime_client_remote_free(c, mem);
+}
+
+void fc_runtime_client_get_stats(const struct fc_runtime_client *c,
+                                 struct fc_runtime_client_stats *out)
+{
+    if (!c || !out)
+        return;
+    memset(out, 0, sizeof(*out));
+    out->retry = c->stat_retry;
+    out->timeout_err = c->stat_timeout_err;
+    out->retx_fast = c->stat_retx_fast;
+    out->retx_recover = c->stat_retx_recover;
+    out->recover_round = c->stat_recover_round;
 }

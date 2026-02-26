@@ -203,6 +203,7 @@ int main(int argc, char **argv)
     uint32_t payload_bytes = 16u * 1024u * 1024u;
     int rounds = 20;
     uint16_t ack_window = 64;
+    int duration_sec = 0;
     int fd;
     struct sockaddr_in peer;
     struct udp_exchange_ctx xctx;
@@ -217,6 +218,8 @@ int main(int argc, char **argv)
     double dur;
     uint64_t total_payload = 0;
     uint64_t total_payload_pkts = 0;
+    struct fc_runtime_client_stats st;
+    uint64_t retx_total;
     if (getenv("FC_UDP_BENCH_DEBUG"))
         g_udp_debug = 1;
 
@@ -230,9 +233,11 @@ int main(int argc, char **argv)
         rounds = atoi(argv[4]);
     if (argc > 5)
         ack_window = (uint16_t)atoi(argv[5]);
+    if (argc > 6)
+        duration_sec = atoi(argv[6]);
 
-    if (payload_bytes == 0 || rounds <= 0 || ack_window == 0) {
-        printf("usage: %s [peer_ip] [port] [payload_bytes] [rounds] [ack_window]\n", argv[0]);
+    if (payload_bytes == 0 || ack_window == 0 || (rounds <= 0 && duration_sec <= 0)) {
+        printf("usage: %s [peer_ip] [port] [payload_bytes] [rounds] [ack_window] [duration_sec]\n", argv[0]);
         return 1;
     }
 
@@ -290,7 +295,7 @@ int main(int argc, char **argv)
     peer_ip6[0] = 0xfc;
     peer_ip6[15] = 0x0b;
     begin = now_sec();
-    for (i = 0; i < rounds; i++) {
+    for (i = 0; duration_sec > 0 ? (now_sec() - begin) < (double)duration_sec : i < rounds; i++) {
         err = fc_runtime_client_remote_malloc(&c, peer_ip6, payload_bytes, ack_window, &m);
         if (err != FC_RUNTIME_OK) {
             printf("FAIL: remote malloc round=%d err=%d\n", i, err);
@@ -317,6 +322,7 @@ int main(int argc, char **argv)
         total_payload_pkts += ((uint64_t)payload_bytes + FC_RUNTIME_DATA_MAX - 1) / FC_RUNTIME_DATA_MAX;
     }
     end = now_sec();
+    rounds = i;
 
     dur = end - begin;
     printf("peer=%s:%d payload_bytes=%u rounds=%d ack_window=%u time=%.6f sec\n",
@@ -328,6 +334,13 @@ int main(int argc, char **argv)
            xctx.tx_pkts, xctx.rx_pkts,
            (double)xctx.tx_bytes * 8.0 / dur / 1e9,
            (double)xctx.rx_bytes * 8.0 / dur / 1e9);
+    fc_runtime_client_get_stats(&c, &st);
+    retx_total = st.retx_fast + st.retx_recover;
+    printf("runtime stats: retry=%" PRIu64 " timeout_err=%" PRIu64
+           " retx_fast=%" PRIu64 " retx_recover=%" PRIu64
+           " recover_round=%" PRIu64 " retx_ratio=%.4f\n",
+           st.retry, st.timeout_err, st.retx_fast, st.retx_recover, st.recover_round,
+           total_payload_pkts ? (double)retx_total / (double)total_payload_pkts : 0.0);
 
     free(src);
     close(fd);
