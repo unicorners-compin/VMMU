@@ -354,6 +354,87 @@ static void runtime_copy_1024(uint8_t *dst, const uint8_t *src)
 #endif
 }
 
+static uint16_t region_cumulative_ack(const fc_runtime_region_t *r)
+{
+    uint16_t i;
+    if (!r || !r->bitmap)
+        return 0;
+    for (i = 0; i < r->total_chunks; i++) {
+        if (!bitmap_test(r->bitmap, i))
+            return i;
+    }
+    return r->total_chunks;
+}
+
+static uint16_t region_highest_seen(const fc_runtime_region_t *r)
+{
+    int i;
+    if (!r || !r->bitmap || r->total_chunks == 0)
+        return 0;
+    for (i = (int)r->total_chunks - 1; i >= 0; i--) {
+        if (bitmap_test(r->bitmap, (uint16_t)i))
+            return (uint16_t)i;
+    }
+    return 0;
+}
+
+static uint16_t region_fill_sack_blocks(const fc_runtime_region_t *r,
+                                        uint16_t start_chunk,
+                                        struct fc_runtime_sack_block *blocks,
+                                        uint16_t max_blocks)
+{
+    uint16_t i;
+    uint16_t n = 0;
+
+    if (!r || !r->bitmap || !blocks || max_blocks == 0)
+        return 0;
+
+    i = start_chunk;
+    while (i < r->total_chunks && n < max_blocks) {
+        uint16_t s;
+        uint16_t e;
+        while (i < r->total_chunks && !bitmap_test(r->bitmap, i))
+            i++;
+        if (i >= r->total_chunks)
+            break;
+        s = i;
+        while (i + 1 < r->total_chunks && bitmap_test(r->bitmap, (uint16_t)(i + 1)))
+            i++;
+        e = i;
+        blocks[n].start_chunk = htons(s);
+        blocks[n].end_chunk = htons(e);
+        n++;
+        i++;
+    }
+    return n;
+}
+
+static uint16_t build_write_ack_ext(const fc_runtime_region_t *r, uint8_t *data)
+{
+    struct fc_runtime_ack_ext ext;
+    uint16_t cum;
+    uint16_t high;
+    uint16_t n;
+    uint16_t used_len;
+
+    if (!r || !data)
+        return 0;
+
+    memset(&ext, 0, sizeof(ext));
+    cum = region_cumulative_ack(r);
+    high = region_highest_seen(r);
+
+    ext.type = htons(FC_RUNTIME_ACK_EXT_TYPE_SACK);
+    ext.cumulative_ack = htons(cum);
+    ext.highest_seen = htons(high);
+    n = region_fill_sack_blocks(r, cum, ext.blocks, FC_RUNTIME_MAX_SACK_BLOCKS);
+    ext.nr_blocks = htons(n);
+
+    used_len = (uint16_t)(8u + (uint16_t)(n * sizeof(struct fc_runtime_sack_block)));
+    memcpy(data, &ext, used_len);
+    return used_len;
+}
+
 static void send_doorbell(const fc_runtime_region_t *r)
 {
     const char *sock_path = getenv(FC_RUNTIME_DOORBELL_SOCK_ENV);
@@ -684,6 +765,12 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
 
         h.size = r->size;
         h.total_chunks = r->total_chunks;
+        if (send_ack) {
+            memset(data, 0, FC_RUNTIME_DATA_MAX);
+            h.data_len = build_write_ack_ext(r, data);
+        } else {
+            h.data_len = 0;
+        }
         break;
 
     case FC_RUNTIME_OP_READ:

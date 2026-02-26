@@ -11,6 +11,8 @@
 #define FC_RUNTIME_PAYLOAD_LEN 1088u
 #define FC_RUNTIME_HDR_LEN 64u
 #define FC_RUNTIME_DATA_MAX (FC_RUNTIME_PAYLOAD_LEN - FC_RUNTIME_HDR_LEN)
+#define FC_RUNTIME_ACK_EXT_TYPE_SACK 1u
+#define FC_RUNTIME_MAX_SACK_BLOCKS 32u
 
 enum fc_runtime_opcode {
     FC_RUNTIME_OP_REMOTE_MALLOC = 1,
@@ -57,6 +59,19 @@ struct fc_runtime_hdr {
 
 int fc_runtime_init(size_t heap_bytes, uint64_t base_offset);
 void fc_runtime_fini(void);
+
+struct fc_runtime_sack_block {
+    uint16_t start_chunk;
+    uint16_t end_chunk;
+} __attribute__((packed));
+
+struct fc_runtime_ack_ext {
+    uint16_t type;
+    uint16_t nr_blocks;
+    uint16_t cumulative_ack;
+    uint16_t highest_seen;
+    struct fc_runtime_sack_block blocks[FC_RUNTIME_MAX_SACK_BLOCKS];
+} __attribute__((packed));
 
 bool fc_runtime_is_packet(const uint8_t *payload, uint16_t payload_len);
 /* return 1: reply this packet; return 0: no immediate reply */

@@ -81,6 +81,109 @@ static int runtime_exchange(struct fc_runtime_client *c,
     return (int)resp_h->status;
 }
 
+static int send_write_chunk(struct fc_runtime_client *c,
+                            const struct fc_runtime_remote_mem *mem,
+                            const uint8_t *src,
+                            uint32_t len,
+                            uint16_t total_chunks,
+                            uint16_t win,
+                            uint16_t chunk_id,
+                            int force_ack,
+                            struct fc_runtime_hdr *resp_h,
+                            uint8_t *resp_payload,
+                            int *got_ack)
+{
+    struct fc_runtime_hdr req;
+    uint8_t chunk[FC_RUNTIME_DATA_MAX];
+    uint32_t off;
+    uint32_t n;
+    int need_ack;
+    int err;
+
+    off = (uint32_t)chunk_id * FC_RUNTIME_DATA_MAX;
+    if (off >= len)
+        return FC_RUNTIME_EINVAL;
+    n = len - off;
+    if (n > FC_RUNTIME_DATA_MAX)
+        n = FC_RUNTIME_DATA_MAX;
+
+    memset(&req, 0, sizeof(req));
+    req.magic = FC_RUNTIME_MAGIC;
+    req.version = FC_RUNTIME_VERSION;
+    req.opcode = FC_RUNTIME_OP_WRITE;
+    req.req_id = c->req_seq++;
+    req.session_id = mem->session_id;
+    memcpy(req.peer_ip, mem->peer_ip, 16);
+    req.vaddr = mem->vaddr;
+    req.offset = off;
+    req.size = mem->size;
+    req.region_id = mem->region_id;
+    req.generation = mem->generation;
+    req.chunk_id = chunk_id;
+    req.total_chunks = total_chunks;
+    req.data_len = (uint16_t)n;
+    req.ack_window = win;
+
+    need_ack = force_ack || (((chunk_id + 1u) % win) == 0u) || (off + n == len);
+    if (need_ack)
+        req.flags |= FC_RUNTIME_F_ACK;
+
+    memset(chunk, 0, sizeof(chunk));
+    memcpy(chunk, src + off, n);
+
+    if (got_ack)
+        *got_ack = need_ack ? 1 : 0;
+
+    err = runtime_exchange(c, &req, chunk,
+                           need_ack ? resp_h : NULL,
+                           need_ack ? resp_payload : NULL,
+                           need_ack ? 1 : 0);
+    return err;
+}
+
+static int parse_sack_ext(const uint8_t *payload,
+                          uint16_t payload_len,
+                          struct fc_runtime_ack_ext *out)
+{
+    const struct fc_runtime_ack_ext *ext;
+    uint16_t i;
+    uint16_t n;
+
+    if (!payload || !out || payload_len < 8)
+        return FC_RUNTIME_EINVAL;
+
+    ext = (const struct fc_runtime_ack_ext *)payload;
+    out->type = ntohs(ext->type);
+    out->nr_blocks = ntohs(ext->nr_blocks);
+    out->cumulative_ack = ntohs(ext->cumulative_ack);
+    out->highest_seen = ntohs(ext->highest_seen);
+    if (out->type != FC_RUNTIME_ACK_EXT_TYPE_SACK)
+        return FC_RUNTIME_EUNSUPPORTED;
+
+    n = out->nr_blocks;
+    if (n > FC_RUNTIME_MAX_SACK_BLOCKS)
+        n = FC_RUNTIME_MAX_SACK_BLOCKS;
+    if ((uint32_t)payload_len < (uint32_t)(8u + n * sizeof(struct fc_runtime_sack_block)))
+        return FC_RUNTIME_EINVAL;
+
+    for (i = 0; i < n; i++) {
+        out->blocks[i].start_chunk = ntohs(ext->blocks[i].start_chunk);
+        out->blocks[i].end_chunk = ntohs(ext->blocks[i].end_chunk);
+    }
+    out->nr_blocks = n;
+    return FC_RUNTIME_OK;
+}
+
+static int sack_contains_chunk(const struct fc_runtime_ack_ext *sack, uint16_t chunk)
+{
+    uint16_t i;
+    for (i = 0; i < sack->nr_blocks; i++) {
+        if (chunk >= sack->blocks[i].start_chunk && chunk <= sack->blocks[i].end_chunk)
+            return 1;
+    }
+    return 0;
+}
+
 int fc_runtime_client_init(struct fc_runtime_client *c,
                            fc_runtime_exchange_fn fn,
                            void *arg,
@@ -151,14 +254,19 @@ int fc_runtime_client_write(struct fc_runtime_client *c,
                             const uint8_t *src,
                             uint32_t len)
 {
-    struct fc_runtime_hdr req;
     struct fc_runtime_hdr resp;
-    uint8_t chunk[FC_RUNTIME_DATA_MAX];
+    struct fc_runtime_ack_ext sack;
+    uint8_t ack_payload[FC_RUNTIME_DATA_MAX];
     uint32_t off = 0;
     uint16_t chunk_id = 0;
     uint16_t total_chunks;
     uint16_t win;
-    int need_ack;
+    uint16_t i;
+    uint16_t miss;
+    uint16_t highest;
+    uint16_t last_cum_ack = 0;
+    uint16_t dup_ack_cnt = 0;
+    int got_ack = 0;
     int err;
 
     if (!c || !mem || !src || len == 0)
@@ -170,46 +278,54 @@ int fc_runtime_client_write(struct fc_runtime_client *c,
     win = mem->ack_window == 0 ? 64 : mem->ack_window;
 
     while (off < len) {
-        uint32_t n = len - off;
-        if (n > FC_RUNTIME_DATA_MAX)
-            n = FC_RUNTIME_DATA_MAX;
+        err = send_write_chunk(c, mem, src, len, total_chunks, win, chunk_id, 0, &resp, ack_payload, &got_ack);
+        if (err != FC_RUNTIME_OK)
+            return err;
 
-        memset(&req, 0, sizeof(req));
-        req.magic = FC_RUNTIME_MAGIC;
-        req.version = FC_RUNTIME_VERSION;
-        req.opcode = FC_RUNTIME_OP_WRITE;
-        req.req_id = c->req_seq++;
-        req.session_id = mem->session_id;
-        memcpy(req.peer_ip, mem->peer_ip, 16);
-        req.vaddr = mem->vaddr;
-        req.offset = off;
-        req.size = mem->size;
-        req.region_id = mem->region_id;
-        req.generation = mem->generation;
-        req.chunk_id = chunk_id;
-        req.total_chunks = total_chunks;
-        req.data_len = (uint16_t)n;
-        req.ack_window = win;
+        if (got_ack && (resp.flags & FC_RUNTIME_F_ACK) != 0 && resp.data_len > 0) {
+            err = parse_sack_ext(ack_payload, resp.data_len, &sack);
+            if (err == FC_RUNTIME_OK) {
+                if (sack.cumulative_ack == last_cum_ack) {
+                    if (dup_ack_cnt < 65535)
+                        dup_ack_cnt++;
+                } else {
+                    last_cum_ack = sack.cumulative_ack;
+                    dup_ack_cnt = 1;
+                }
 
-        need_ack = (((chunk_id + 1u) % win) == 0u) || (off + n == len);
-        if (need_ack)
-            req.flags |= FC_RUNTIME_F_ACK;
+                highest = sack.highest_seen;
+                if (highest >= total_chunks)
+                    highest = (uint16_t)(total_chunks - 1);
 
-        memset(chunk, 0, sizeof(chunk));
-        memcpy(chunk, src + off, n);
+                if (dup_ack_cnt >= 3 && sack.cumulative_ack <= highest) {
+                    for (miss = sack.cumulative_ack; miss <= highest; miss++) {
+                        if (sack_contains_chunk(&sack, miss))
+                            continue;
+                        err = send_write_chunk(c, mem, src, len, total_chunks, win, miss, 1, &resp, ack_payload, &got_ack);
+                        if (err != FC_RUNTIME_OK)
+                            return err;
+                    }
+                    dup_ack_cnt = 0;
+                }
 
-        if (need_ack) {
-            err = runtime_exchange(c, &req, chunk, &resp, NULL, 1);
-            if (err != FC_RUNTIME_OK)
-                return err;
-        } else {
-            err = runtime_exchange(c, &req, chunk, NULL, NULL, 0);
-            if (err != FC_RUNTIME_OK)
-                return err;
+                if ((resp.flags & FC_RUNTIME_F_COMPLETE) != 0) {
+                    return FC_RUNTIME_OK;
+                }
+            }
         }
 
-        off += n;
+        off += FC_RUNTIME_DATA_MAX;
+        if (off > len)
+            off = len;
         chunk_id++;
+    }
+
+    for (i = 0; i < total_chunks; i++) {
+        err = send_write_chunk(c, mem, src, len, total_chunks, win, i, 1, &resp, ack_payload, &got_ack);
+        if (err != FC_RUNTIME_OK)
+            return err;
+        if ((resp.flags & FC_RUNTIME_F_COMPLETE) != 0)
+            return FC_RUNTIME_OK;
     }
 
     return FC_RUNTIME_OK;
