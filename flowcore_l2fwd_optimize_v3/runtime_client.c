@@ -312,10 +312,10 @@ int fc_runtime_client_remote_malloc(struct fc_runtime_client *c,
     return FC_RUNTIME_OK;
 }
 
-int fc_runtime_client_write(struct fc_runtime_client *c,
-                            const struct fc_runtime_remote_mem *mem,
-                            const uint8_t *src,
-                            uint32_t len)
+int fc_runtime_client_remote_write(struct fc_runtime_client *c,
+                                   const struct fc_runtime_remote_mem *mem,
+                                   const uint8_t *src,
+                                   uint32_t len)
 {
     struct fc_runtime_hdr resp;
     struct fc_runtime_ack_ext sack;
@@ -424,11 +424,11 @@ int fc_runtime_client_write(struct fc_runtime_client *c,
     return err;
 }
 
-int fc_runtime_client_read(struct fc_runtime_client *c,
-                           const struct fc_runtime_remote_mem *mem,
-                           uint32_t offset,
-                           uint32_t len,
-                           uint8_t *out)
+int fc_runtime_client_remote_read(struct fc_runtime_client *c,
+                                  const struct fc_runtime_remote_mem *mem,
+                                  uint32_t offset,
+                                  uint32_t len,
+                                  uint8_t *out)
 {
     struct fc_runtime_hdr req;
     struct fc_runtime_hdr resp;
@@ -461,8 +461,8 @@ int fc_runtime_client_read(struct fc_runtime_client *c,
     return FC_RUNTIME_OK;
 }
 
-int fc_runtime_client_free(struct fc_runtime_client *c,
-                           const struct fc_runtime_remote_mem *mem)
+int fc_runtime_client_remote_free(struct fc_runtime_client *c,
+                                  const struct fc_runtime_remote_mem *mem)
 {
     struct fc_runtime_hdr req;
     struct fc_runtime_hdr resp;
@@ -488,4 +488,27 @@ int fc_runtime_client_free(struct fc_runtime_client *c,
     if (err != FC_RUNTIME_OK)
         return err;
     return FC_RUNTIME_OK;
+}
+
+int fc_runtime_client_write(struct fc_runtime_client *c,
+                            const struct fc_runtime_remote_mem *mem,
+                            const uint8_t *src,
+                            uint32_t len)
+{
+    return fc_runtime_client_remote_write(c, mem, src, len);
+}
+
+int fc_runtime_client_read(struct fc_runtime_client *c,
+                           const struct fc_runtime_remote_mem *mem,
+                           uint32_t offset,
+                           uint32_t len,
+                           uint8_t *out)
+{
+    return fc_runtime_client_remote_read(c, mem, offset, len, out);
+}
+
+int fc_runtime_client_free(struct fc_runtime_client *c,
+                           const struct fc_runtime_remote_mem *mem)
+{
+    return fc_runtime_client_remote_free(c, mem);
 }

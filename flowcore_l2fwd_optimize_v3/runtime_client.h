@@ -44,6 +44,20 @@ int fc_runtime_client_remote_malloc(struct fc_runtime_client *c,
                                     uint16_t ack_window,
                                     struct fc_runtime_remote_mem *out);
 
+int fc_runtime_client_remote_write(struct fc_runtime_client *c,
+                                   const struct fc_runtime_remote_mem *mem,
+                                   const uint8_t *src,
+                                   uint32_t len);
+
+int fc_runtime_client_remote_read(struct fc_runtime_client *c,
+                                  const struct fc_runtime_remote_mem *mem,
+                                  uint32_t offset,
+                                  uint32_t len,
+                                  uint8_t *out);
+
+int fc_runtime_client_remote_free(struct fc_runtime_client *c,
+                                  const struct fc_runtime_remote_mem *mem);
+
 int fc_runtime_client_write(struct fc_runtime_client *c,
                             const struct fc_runtime_remote_mem *mem,
                             const uint8_t *src,
