@@ -1,0 +1,4 @@
+flowcore_l2fwd_optimize_v3/build/
+flowcore_l2fwd_optimize_v3/l2fwd-plugin-host
+flowcore_l2fwd_optimize_v3/libnv12_patcher.so
+flowcore_l2fwd_optimize_v3/*.log
