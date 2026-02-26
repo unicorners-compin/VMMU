@@ -19,6 +19,7 @@ static void hdr_hton(struct fc_runtime_hdr *h)
     h->total_chunks = htons(h->total_chunks);
     h->data_len = htons(h->data_len);
     h->ack_window = htons(h->ack_window);
+    h->session_id = htons(h->session_id);
 }
 
 static void hdr_ntoh(struct fc_runtime_hdr *h)
@@ -36,6 +37,7 @@ static void hdr_ntoh(struct fc_runtime_hdr *h)
     h->total_chunks = ntohs(h->total_chunks);
     h->data_len = ntohs(h->data_len);
     h->ack_window = ntohs(h->ack_window);
+    h->session_id = ntohs(h->session_id);
 }
 
 static int runtime_exchange(struct fc_runtime_client *c,
@@ -91,6 +93,16 @@ int fc_runtime_client_init(struct fc_runtime_client *c,
     c->arg = arg;
     c->timeout_ms = timeout_ms == 0 ? 100 : timeout_ms;
     c->req_seq = 1;
+    c->session_id = 1;
+    return FC_RUNTIME_OK;
+}
+
+int fc_runtime_client_set_session(struct fc_runtime_client *c, uint16_t session_id)
+{
+    if (!c || session_id == 0)
+        return FC_RUNTIME_EINVAL;
+    c->session_id = session_id;
+    c->req_seq = 1;
     return FC_RUNTIME_OK;
 }
 
@@ -113,6 +125,7 @@ int fc_runtime_client_remote_malloc(struct fc_runtime_client *c,
     req.opcode = FC_RUNTIME_OP_REMOTE_MALLOC;
     req.flags = FC_RUNTIME_F_ACK;
     req.req_id = c->req_seq++;
+    req.session_id = c->session_id;
     memcpy(req.peer_ip, peer_ip, 16);
     req.size = bytes;
     req.ack_window = ack_window == 0 ? 64 : ack_window;
@@ -123,6 +136,7 @@ int fc_runtime_client_remote_malloc(struct fc_runtime_client *c,
 
     memset(out, 0, sizeof(*out));
     memcpy(out->peer_ip, peer_ip, 16);
+    out->session_id = c->session_id;
     out->vaddr = resp.vaddr;
     out->size = resp.size;
     out->region_id = resp.region_id;
@@ -165,6 +179,7 @@ int fc_runtime_client_write(struct fc_runtime_client *c,
         req.version = FC_RUNTIME_VERSION;
         req.opcode = FC_RUNTIME_OP_WRITE;
         req.req_id = c->req_seq++;
+        req.session_id = mem->session_id;
         memcpy(req.peer_ip, mem->peer_ip, 16);
         req.vaddr = mem->vaddr;
         req.offset = off;
@@ -221,6 +236,7 @@ int fc_runtime_client_read(struct fc_runtime_client *c,
     req.opcode = FC_RUNTIME_OP_READ;
     req.flags = FC_RUNTIME_F_ACK;
     req.req_id = c->req_seq++;
+    req.session_id = mem->session_id;
     memcpy(req.peer_ip, mem->peer_ip, 16);
     req.vaddr = mem->vaddr;
     req.offset = offset;
@@ -252,6 +268,7 @@ int fc_runtime_client_free(struct fc_runtime_client *c,
     req.opcode = FC_RUNTIME_OP_FREE;
     req.flags = FC_RUNTIME_F_ACK;
     req.req_id = c->req_seq++;
+    req.session_id = mem->session_id;
     memcpy(req.peer_ip, mem->peer_ip, 16);
     req.vaddr = mem->vaddr;
     req.size = mem->size;

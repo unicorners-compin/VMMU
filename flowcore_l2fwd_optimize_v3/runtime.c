@@ -17,6 +17,9 @@
 #define FC_RUNTIME_MAX_BLOCKS 4096
 #define FC_RUNTIME_ALIGN 64ULL
 #define FC_RUNTIME_MAX_REGIONS 1024
+#define FC_RUNTIME_MAX_SESSIONS 256
+#define FC_RUNTIME_REQ_WINDOW 1024
+#define FC_RUNTIME_REQ_BITMAP_U64 (FC_RUNTIME_REQ_WINDOW / 64)
 #define FC_RUNTIME_DOORBELL_SOCK_ENV "FC_DOORBELL_SOCK"
 
 typedef struct fc_runtime_block {
@@ -39,6 +42,15 @@ typedef struct fc_runtime_region {
     uint8_t doorbelled;
 } fc_runtime_region_t;
 
+typedef struct fc_runtime_session {
+    uint8_t used;
+    uint8_t peer_ip[16];
+    uint16_t session_id;
+    uint16_t reserved;
+    uint32_t max_req_id;
+    uint64_t bitmap[FC_RUNTIME_REQ_BITMAP_U64];
+} fc_runtime_session_t;
+
 static uint8_t *g_heap;
 static uint64_t g_heap_bytes;
 static uint64_t g_base_offset;
@@ -47,6 +59,7 @@ static uint32_t g_block_num;
 
 static fc_runtime_region_t g_regions[FC_RUNTIME_MAX_REGIONS];
 static uint32_t g_next_region_id = 1;
+static fc_runtime_session_t g_sessions[FC_RUNTIME_MAX_SESSIONS];
 
 static uint64_t align_up_u64(uint64_t v, uint64_t align)
 {
@@ -198,6 +211,108 @@ static void bitmap_set(uint8_t *bitmap, uint16_t idx)
     bitmap[idx / 8u] |= (uint8_t)(1u << (idx % 8u));
 }
 
+static void req_bitmap_mark(uint64_t bitmap[FC_RUNTIME_REQ_BITMAP_U64], uint32_t back)
+{
+    bitmap[back / 64u] |= (1ULL << (back % 64u));
+}
+
+static bool req_bitmap_test(const uint64_t bitmap[FC_RUNTIME_REQ_BITMAP_U64], uint32_t back)
+{
+    return (bitmap[back / 64u] & (1ULL << (back % 64u))) != 0;
+}
+
+static void req_bitmap_shift_left(uint64_t bitmap[FC_RUNTIME_REQ_BITMAP_U64], uint32_t shift)
+{
+    uint32_t word_shift;
+    uint32_t bit_shift;
+    int i;
+
+    if (shift >= FC_RUNTIME_REQ_WINDOW) {
+        memset(bitmap, 0, FC_RUNTIME_REQ_BITMAP_U64 * sizeof(uint64_t));
+        return;
+    }
+
+    if (shift == 0)
+        return;
+
+    word_shift = shift / 64u;
+    bit_shift = shift % 64u;
+
+    if (word_shift > 0) {
+        for (i = FC_RUNTIME_REQ_BITMAP_U64 - 1; i >= 0; i--) {
+            if ((uint32_t)i >= word_shift)
+                bitmap[i] = bitmap[i - word_shift];
+            else
+                bitmap[i] = 0;
+        }
+    }
+
+    if (bit_shift > 0) {
+        for (i = FC_RUNTIME_REQ_BITMAP_U64 - 1; i > 0; i--) {
+            bitmap[i] = (bitmap[i] << bit_shift) | (bitmap[i - 1] >> (64u - bit_shift));
+        }
+        bitmap[0] <<= bit_shift;
+    }
+}
+
+static fc_runtime_session_t *session_get_or_create(const uint8_t peer_ip[16], uint16_t session_id)
+{
+    uint32_t i;
+    fc_runtime_session_t *free_slot = NULL;
+
+    for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++) {
+        fc_runtime_session_t *s = &g_sessions[i];
+        if (!s->used) {
+            if (!free_slot)
+                free_slot = s;
+            continue;
+        }
+        if (s->session_id == session_id && memcmp(s->peer_ip, peer_ip, 16) == 0)
+            return s;
+    }
+
+    if (!free_slot)
+        return NULL;
+
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->used = 1;
+    free_slot->session_id = session_id;
+    memcpy(free_slot->peer_ip, peer_ip, 16);
+    return free_slot;
+}
+
+static int session_accept_req(fc_runtime_session_t *s, uint32_t req_id)
+{
+    uint32_t delta;
+    uint32_t back;
+
+    if (!s || req_id == 0)
+        return FC_RUNTIME_EINVAL;
+
+    if (s->max_req_id == 0) {
+        s->max_req_id = req_id;
+        req_bitmap_mark(s->bitmap, 0);
+        return FC_RUNTIME_OK;
+    }
+
+    if (req_id > s->max_req_id) {
+        delta = req_id - s->max_req_id;
+        req_bitmap_shift_left(s->bitmap, delta);
+        s->max_req_id = req_id;
+        req_bitmap_mark(s->bitmap, 0);
+        return FC_RUNTIME_OK;
+    }
+
+    back = s->max_req_id - req_id;
+    if (back >= FC_RUNTIME_REQ_WINDOW)
+        return FC_RUNTIME_EREPLAY;
+    if (req_bitmap_test(s->bitmap, back))
+        return FC_RUNTIME_EREPLAY;
+
+    req_bitmap_mark(s->bitmap, back);
+    return FC_RUNTIME_OK;
+}
+
 static void runtime_copy_1024(uint8_t *dst, const uint8_t *src)
 {
 #if defined(__AVX512F__)
@@ -346,6 +461,7 @@ static void hdr_ntoh(struct fc_runtime_hdr *h)
     h->total_chunks = ntohs(h->total_chunks);
     h->data_len = ntohs(h->data_len);
     h->ack_window = ntohs(h->ack_window);
+    h->session_id = ntohs(h->session_id);
 }
 
 static void hdr_hton(struct fc_runtime_hdr *h)
@@ -363,6 +479,7 @@ static void hdr_hton(struct fc_runtime_hdr *h)
     h->total_chunks = htons(h->total_chunks);
     h->data_len = htons(h->data_len);
     h->ack_window = htons(h->ack_window);
+    h->session_id = htons(h->session_id);
 }
 
 int fc_runtime_init(size_t heap_bytes, uint64_t base_offset)
@@ -388,6 +505,7 @@ int fc_runtime_init(size_t heap_bytes, uint64_t base_offset)
     memset(g_regions, 0, sizeof(g_regions));
     for (i = 0; i < FC_RUNTIME_MAX_REGIONS; i++)
         g_regions[i].generation = 1;
+    memset(g_sessions, 0, sizeof(g_sessions));
 
     return 0;
 }
@@ -406,6 +524,7 @@ void fc_runtime_fini(void)
     g_heap_bytes = 0;
     g_base_offset = 0;
     g_block_num = 0;
+    memset(g_sessions, 0, sizeof(g_sessions));
 }
 
 bool fc_runtime_is_packet(const uint8_t *payload, uint16_t payload_len)
@@ -442,6 +561,28 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
         return 0;
 
     h.status = FC_RUNTIME_OK;
+    if (h.session_id == 0) {
+        h.status = FC_RUNTIME_EINVAL;
+        h.flags |= FC_RUNTIME_F_ACK;
+        send_ack = 1;
+        goto out_reply;
+    }
+
+    {
+        fc_runtime_session_t *sess = session_get_or_create(h.peer_ip, h.session_id);
+        if (!sess) {
+            h.status = FC_RUNTIME_ENOSPACE;
+            h.flags |= FC_RUNTIME_F_ACK;
+            send_ack = 1;
+            goto out_reply;
+        }
+        h.status = session_accept_req(sess, h.req_id);
+        if (h.status != FC_RUNTIME_OK) {
+            h.flags |= FC_RUNTIME_F_ACK;
+            send_ack = 1;
+            goto out_reply;
+        }
+    }
 
     switch (h.opcode) {
     case FC_RUNTIME_OP_REMOTE_MALLOC: {
@@ -599,6 +740,7 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
         break;
     }
 
+out_reply:
     {
         struct fc_runtime_hdr out = h;
         hdr_hton(&out);

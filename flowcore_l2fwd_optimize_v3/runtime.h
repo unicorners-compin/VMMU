@@ -32,6 +32,7 @@ enum fc_runtime_status {
     FC_RUNTIME_ERANGE = 4,
     FC_RUNTIME_ENOSPACE = 5,
     FC_RUNTIME_EUNSUPPORTED = 6,
+    FC_RUNTIME_EREPLAY = 7,
 };
 
 struct fc_runtime_hdr {
@@ -51,7 +52,7 @@ struct fc_runtime_hdr {
     uint16_t total_chunks;
     uint16_t data_len;
     uint16_t ack_window;
-    uint16_t reserved;
+    uint16_t session_id;
 } __attribute__((packed));
 
 int fc_runtime_init(size_t heap_bytes, uint64_t base_offset);

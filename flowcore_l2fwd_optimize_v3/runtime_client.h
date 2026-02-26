@@ -17,10 +17,12 @@ struct fc_runtime_client {
     void *arg;
     uint32_t req_seq;
     uint32_t timeout_ms;
+    uint16_t session_id;
 };
 
 struct fc_runtime_remote_mem {
     uint8_t peer_ip[16];
+    uint16_t session_id;
     uint64_t vaddr;
     uint32_t size;
     uint32_t region_id;
@@ -33,6 +35,8 @@ int fc_runtime_client_init(struct fc_runtime_client *c,
                            fc_runtime_exchange_fn fn,
                            void *arg,
                            uint32_t timeout_ms);
+
+int fc_runtime_client_set_session(struct fc_runtime_client *c, uint16_t session_id);
 
 int fc_runtime_client_remote_malloc(struct fc_runtime_client *c,
                                     const uint8_t peer_ip[16],
