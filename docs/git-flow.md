@@ -1,47 +1,73 @@
-# Git Flow Rules
+# Git Flow 开发规范（强制）
 
-## Branch Model
-- `main`: production-ready, release tags only.
-- `develop`: integration branch for next release.
-- `feature/*`: scoped implementation work from `develop`.
-- `release/*`: release hardening from `develop`.
-- `hotfix/*`: emergency fixes from `main`.
+## 1. 分支模型
+- `main`：生产可发布分支，只接受 release/hotfix 合并。
+- `develop`：日常集成分支，所有 feature 最终汇入此分支。
+- `feature/*`：功能开发分支，从 `develop` 切出。
+- `release/*`：发版加固分支，从 `develop` 切出。
+- `hotfix/*`：线上紧急修复分支，从 `main` 切出。
 
-## Naming Convention
+## 2. 分支命名规范
 - `feature/<issue-id>-<short-topic>`
 - `release/<version>`
-- `hotfix/<version>-<topic>`
+- `hotfix/<version>-<short-topic>`
 
-## Commit Convention
-- Conventional commits required.
-- Format: `<type>(<scope>): <summary>`
-- Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `chore`.
+示例：
+- `feature/12-sliding-window-retransmit`
+- `release/v0.2.0`
+- `hotfix/v0.2.1-doorbell-dup-fix`
 
-## PR Policy
-- Feature PR target: `develop`.
-- Release PR target: `main` and back-merge to `develop`.
-- Hotfix PR target: `main` and cherry-pick/back-merge to `develop`.
-- Minimum 1 reviewer.
-- CI must pass before merge.
+## 3. 开发流程
+1. 在 GitHub issue 中明确需求和验收标准。
+2. 从 `develop` 切 `feature/*` 分支。
+3. 本地开发 + 单元测试 + 必要压测。
+4. 提交 PR 到 `develop`，完成评审后合并。
+5. 发版阶段从 `develop` 切 `release/*`，做回归与修复。
+6. release 合并到 `main` 并打 tag，再回合并到 `develop`。
 
-## Merge Strategy
-- Use squash merge for `feature/*`.
-- Use merge commit for `release/*` and `hotfix/*` to preserve history.
+## 4. 提交规范
+- 采用 Conventional Commits：
+  - `feat(scope): ...`
+  - `fix(scope): ...`
+  - `perf(scope): ...`
+  - `refactor(scope): ...`
+  - `test(scope): ...`
+  - `docs(scope): ...`
+  - `chore(scope): ...`
 
-## Branch Protection
-- Protect `main` and `develop`.
-- Require status checks, signed commits (if enabled), and PR review.
-- Disallow direct push.
+要求：
+- 一次提交只做一件逻辑相对完整的事。
+- 提交信息必须能说明“改了什么 + 为什么改”。
 
-## Release Process
-1. Cut `release/<version>` from `develop`.
-2. Run regression/perf/security checks.
-3. Bump version and changelog.
-4. Merge to `main`, tag `v<version>`.
-5. Back-merge release branch into `develop`.
+## 5. PR 规范
+- `feature/*` 只能提 PR 到 `develop`。
+- `release/*` PR 到 `main`，随后回合并到 `develop`。
+- `hotfix/*` PR 到 `main`，随后 cherry-pick/回合并到 `develop`。
+- PR 必须包含：
+  - 变更摘要
+  - 风险评估
+  - 测试证据（日志/截图/数据）
+  - 回滚方案
 
-## Hotfix Process
-1. Cut `hotfix/<version>-<topic>` from `main`.
-2. Implement and validate fix.
-3. Merge to `main`, tag patch release.
-4. Back-merge/cherry-pick into `develop`.
+## 6. 保护策略
+- `main`、`develop` 必须开启分支保护。
+- 禁止直接 push。
+- 必须通过 CI。
+- 至少 1 位 reviewer 通过后才可合并。
+
+## 7. 合并策略
+- `feature/*` 建议 squash merge（保证历史整洁）。
+- `release/*` 和 `hotfix/*` 建议 merge commit（保留语义边界）。
+
+## 8. 发版流程
+1. `develop` -> `release/<version>`。
+2. 运行回归、性能、安全检查。
+3. 修正版本号与变更日志。
+4. 合并到 `main` 并打 `v<version>` tag。
+5. 将 release 分支回合并到 `develop`。
+
+## 9. 热修流程
+1. `main` -> `hotfix/<version>-<topic>`。
+2. 快速修复并验证。
+3. 合并到 `main`，打 patch tag。
+4. 回合并或 cherry-pick 到 `develop`。
