@@ -563,6 +563,98 @@ static void hdr_hton(struct fc_runtime_hdr *h)
     h->session_id = htons(h->session_id);
 }
 
+static int validate_remote_malloc_req(const struct fc_runtime_hdr *h)
+{
+    if (!h)
+        return FC_RUNTIME_EINVAL;
+    if ((h->flags & FC_RUNTIME_F_ACK) == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->size == 0 || h->data_len != 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->vaddr != 0 || h->offset != 0 || h->region_id != 0 || h->generation != 0 ||
+        h->chunk_id != 0 || h->total_chunks != 0)
+        return FC_RUNTIME_EINVAL;
+    return FC_RUNTIME_OK;
+}
+
+static int validate_write_req(const struct fc_runtime_hdr *h)
+{
+    uint32_t expected_offset;
+
+    if (!h)
+        return FC_RUNTIME_EINVAL;
+    if (h->region_id == 0 || h->generation == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->size == 0 || h->total_chunks == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->data_len == 0 || h->data_len > FC_RUNTIME_DATA_MAX)
+        return FC_RUNTIME_EINVAL;
+    if (h->chunk_id >= h->total_chunks)
+        return FC_RUNTIME_EINVAL;
+
+    expected_offset = (uint32_t)h->chunk_id * FC_RUNTIME_DATA_MAX;
+    if (h->offset != expected_offset)
+        return FC_RUNTIME_EINVAL;
+
+    if (h->chunk_id + 1u < h->total_chunks) {
+        if (h->data_len != FC_RUNTIME_DATA_MAX)
+            return FC_RUNTIME_EINVAL;
+    } else if (h->data_len > FC_RUNTIME_DATA_MAX) {
+        return FC_RUNTIME_EINVAL;
+    }
+    if (h->offset + h->data_len < h->offset)
+        return FC_RUNTIME_EINVAL;
+    if (h->offset + h->data_len == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->size != 0 && h->offset + h->data_len > h->size)
+        return FC_RUNTIME_EINVAL;
+    return FC_RUNTIME_OK;
+}
+
+static int validate_read_req(const struct fc_runtime_hdr *h)
+{
+    if (!h)
+        return FC_RUNTIME_EINVAL;
+    if ((h->flags & FC_RUNTIME_F_ACK) == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->region_id == 0 || h->generation == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->size == 0 || h->size > FC_RUNTIME_DATA_MAX || h->data_len != 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->total_chunks != 0 || h->chunk_id != 0)
+        return FC_RUNTIME_EINVAL;
+    return FC_RUNTIME_OK;
+}
+
+static int validate_free_req(const struct fc_runtime_hdr *h)
+{
+    if (!h)
+        return FC_RUNTIME_EINVAL;
+    if ((h->flags & FC_RUNTIME_F_ACK) == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->region_id == 0 || h->generation == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->data_len != 0)
+        return FC_RUNTIME_EINVAL;
+    return FC_RUNTIME_OK;
+}
+
+static int validate_opcode_req(const struct fc_runtime_hdr *h)
+{
+    switch (h->opcode) {
+    case FC_RUNTIME_OP_REMOTE_MALLOC:
+        return validate_remote_malloc_req(h);
+    case FC_RUNTIME_OP_WRITE:
+        return validate_write_req(h);
+    case FC_RUNTIME_OP_READ:
+        return validate_read_req(h);
+    case FC_RUNTIME_OP_FREE:
+        return validate_free_req(h);
+    default:
+        return FC_RUNTIME_EUNSUPPORTED;
+    }
+}
+
 int fc_runtime_init(size_t heap_bytes, uint64_t base_offset)
 {
     uint32_t i;
@@ -665,6 +757,13 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
         }
     }
 
+    h.status = validate_opcode_req(&h);
+    if (h.status != FC_RUNTIME_OK) {
+        h.flags |= FC_RUNTIME_F_ACK;
+        send_ack = 1;
+        goto out_reply;
+    }
+
     switch (h.opcode) {
     case FC_RUNTIME_OP_REMOTE_MALLOC: {
         uint64_t req_size = h.size;
@@ -714,7 +813,7 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             send_ack = 1;
             break;
         }
-        if (h.data_len == 0 || h.data_len > FC_RUNTIME_DATA_MAX) {
+        if (memcmp(r->peer_ip, h.peer_ip, 16) != 0 || r->vaddr != h.vaddr || r->size != h.size) {
             h.status = FC_RUNTIME_EINVAL;
             send_ack = 1;
             break;
@@ -780,7 +879,7 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             send_ack = 1;
             break;
         }
-        if (h.size == 0 || h.size > FC_RUNTIME_DATA_MAX) {
+        if (memcmp(r->peer_ip, h.peer_ip, 16) != 0 || r->vaddr != h.vaddr) {
             h.status = FC_RUNTIME_EINVAL;
             send_ack = 1;
             break;
@@ -808,6 +907,11 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
         r = region_find(h.region_id, h.generation);
         if (!r) {
             h.status = FC_RUNTIME_ENOTFOUND;
+            send_ack = 1;
+            break;
+        }
+        if (memcmp(r->peer_ip, h.peer_ip, 16) != 0 || r->vaddr != h.vaddr || h.size != r->size) {
+            h.status = FC_RUNTIME_EINVAL;
             send_ack = 1;
             break;
         }
