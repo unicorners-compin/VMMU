@@ -7,6 +7,8 @@
 
 #define FC_RUNTIME_RTO_MAX_RETRY 8u
 #define FC_RUNTIME_RECOVERY_MAX_ROUNDS 16u
+#define FC_RUNTIME_EIO_RX -1002
+#define FC_RUNTIME_EIO_MISMATCH -1003
 
 static void hdr_hton(struct fc_runtime_hdr *h)
 {
@@ -75,16 +77,16 @@ static int runtime_exchange(struct fc_runtime_client *c,
         return FC_RUNTIME_OK;
 
     if (rx_len != FC_RUNTIME_PAYLOAD_LEN)
-        return FC_RUNTIME_ENOTFOUND;
+        return FC_RUNTIME_EIO_RX;
 
     memcpy(resp_h, rx, sizeof(*resp_h));
     hdr_ntoh(resp_h);
     if (resp_h->magic != FC_RUNTIME_MAGIC || resp_h->version != FC_RUNTIME_VERSION)
-        return FC_RUNTIME_ENOTFOUND;
+        return FC_RUNTIME_EIO_MISMATCH;
     if (resp_h->req_id != req_h->req_id ||
         resp_h->opcode != req_h->opcode ||
         resp_h->session_id != req_h->session_id)
-        return FC_RUNTIME_ENOTFOUND;
+        return FC_RUNTIME_EIO_MISMATCH;
     if (resp_data && resp_h->data_len > 0 && resp_h->data_len <= FC_RUNTIME_DATA_MAX)
         memcpy(resp_data, rx + FC_RUNTIME_HDR_LEN, resp_h->data_len);
 
