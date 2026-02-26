@@ -1,8 +1,12 @@
 #include <arpa/inet.h>
 #include <endian.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "runtime_client.h"
+
+#define FC_RUNTIME_RTO_MAX_RETRY 8u
+#define FC_RUNTIME_RECOVERY_MAX_ROUNDS 16u
 
 static void hdr_hton(struct fc_runtime_hdr *h)
 {
@@ -81,6 +85,25 @@ static int runtime_exchange(struct fc_runtime_client *c,
     return (int)resp_h->status;
 }
 
+static int runtime_exchange_retry(struct fc_runtime_client *c,
+                                  struct fc_runtime_hdr *req_h,
+                                  const uint8_t *req_data,
+                                  struct fc_runtime_hdr *resp_h,
+                                  uint8_t *resp_data,
+                                  int expect_resp,
+                                  uint32_t max_retry)
+{
+    uint32_t i;
+    int err = FC_RUNTIME_ENOTFOUND;
+
+    for (i = 0; i <= max_retry; i++) {
+        err = runtime_exchange(c, req_h, req_data, resp_h, resp_data, expect_resp);
+        if (err >= 0)
+            return err;
+    }
+    return err;
+}
+
 static int send_write_chunk(struct fc_runtime_client *c,
                             const struct fc_runtime_remote_mem *mem,
                             const uint8_t *src,
@@ -134,10 +157,11 @@ static int send_write_chunk(struct fc_runtime_client *c,
     if (got_ack)
         *got_ack = need_ack ? 1 : 0;
 
-    err = runtime_exchange(c, &req, chunk,
-                           need_ack ? resp_h : NULL,
-                           need_ack ? resp_payload : NULL,
-                           need_ack ? 1 : 0);
+    if (need_ack) {
+        err = runtime_exchange_retry(c, &req, chunk, resp_h, resp_payload, 1, FC_RUNTIME_RTO_MAX_RETRY);
+    } else {
+        err = runtime_exchange(c, &req, chunk, NULL, NULL, 0);
+    }
     return err;
 }
 
@@ -182,6 +206,45 @@ static int sack_contains_chunk(const struct fc_runtime_ack_ext *sack, uint16_t c
             return 1;
     }
     return 0;
+}
+
+static void mark_acked_by_sack(uint8_t *acked, uint16_t total_chunks, const struct fc_runtime_ack_ext *sack)
+{
+    uint16_t i;
+    uint16_t j;
+    uint16_t n;
+
+    if (!acked || !sack)
+        return;
+
+    n = sack->cumulative_ack;
+    if (n > total_chunks)
+        n = total_chunks;
+    for (i = 0; i < n; i++)
+        acked[i] = 1;
+
+    for (i = 0; i < sack->nr_blocks; i++) {
+        uint16_t s = sack->blocks[i].start_chunk;
+        uint16_t e = sack->blocks[i].end_chunk;
+        if (s >= total_chunks)
+            continue;
+        if (e >= total_chunks)
+            e = (uint16_t)(total_chunks - 1);
+        for (j = s; j <= e; j++)
+            acked[j] = 1;
+    }
+}
+
+static int all_chunks_acked(const uint8_t *acked, uint16_t total_chunks)
+{
+    uint16_t i;
+    if (!acked)
+        return 0;
+    for (i = 0; i < total_chunks; i++) {
+        if (!acked[i])
+            return 0;
+    }
+    return 1;
 }
 
 int fc_runtime_client_init(struct fc_runtime_client *c,
@@ -233,7 +296,7 @@ int fc_runtime_client_remote_malloc(struct fc_runtime_client *c,
     req.size = bytes;
     req.ack_window = ack_window == 0 ? 64 : ack_window;
 
-    err = runtime_exchange(c, &req, NULL, &resp, NULL, 1);
+    err = runtime_exchange_retry(c, &req, NULL, &resp, NULL, 1, FC_RUNTIME_RTO_MAX_RETRY);
     if (err != FC_RUNTIME_OK)
         return err;
 
@@ -266,6 +329,8 @@ int fc_runtime_client_write(struct fc_runtime_client *c,
     uint16_t highest;
     uint16_t last_cum_ack = 0;
     uint16_t dup_ack_cnt = 0;
+    uint16_t recover_round = 0;
+    uint8_t *acked = NULL;
     int got_ack = 0;
     int err;
 
@@ -276,15 +341,21 @@ int fc_runtime_client_write(struct fc_runtime_client *c,
 
     total_chunks = (uint16_t)((len + FC_RUNTIME_DATA_MAX - 1) / FC_RUNTIME_DATA_MAX);
     win = mem->ack_window == 0 ? 64 : mem->ack_window;
+    acked = calloc((size_t)total_chunks, 1);
+    if (!acked)
+        return FC_RUNTIME_ENOMEM;
 
     while (off < len) {
         err = send_write_chunk(c, mem, src, len, total_chunks, win, chunk_id, 0, &resp, ack_payload, &got_ack);
-        if (err != FC_RUNTIME_OK)
+        if (err != FC_RUNTIME_OK) {
+            free(acked);
             return err;
+        }
 
         if (got_ack && (resp.flags & FC_RUNTIME_F_ACK) != 0 && resp.data_len > 0) {
             err = parse_sack_ext(ack_payload, resp.data_len, &sack);
             if (err == FC_RUNTIME_OK) {
+                mark_acked_by_sack(acked, total_chunks, &sack);
                 if (sack.cumulative_ack == last_cum_ack) {
                     if (dup_ack_cnt < 65535)
                         dup_ack_cnt++;
@@ -302,13 +373,20 @@ int fc_runtime_client_write(struct fc_runtime_client *c,
                         if (sack_contains_chunk(&sack, miss))
                             continue;
                         err = send_write_chunk(c, mem, src, len, total_chunks, win, miss, 1, &resp, ack_payload, &got_ack);
-                        if (err != FC_RUNTIME_OK)
+                        if (err != FC_RUNTIME_OK) {
+                            free(acked);
                             return err;
+                        }
+                        if (got_ack && (resp.flags & FC_RUNTIME_F_ACK) != 0 && resp.data_len > 0) {
+                            if (parse_sack_ext(ack_payload, resp.data_len, &sack) == FC_RUNTIME_OK)
+                                mark_acked_by_sack(acked, total_chunks, &sack);
+                        }
                     }
                     dup_ack_cnt = 0;
                 }
 
                 if ((resp.flags & FC_RUNTIME_F_COMPLETE) != 0) {
+                    free(acked);
                     return FC_RUNTIME_OK;
                 }
             }
@@ -320,15 +398,30 @@ int fc_runtime_client_write(struct fc_runtime_client *c,
         chunk_id++;
     }
 
-    for (i = 0; i < total_chunks; i++) {
-        err = send_write_chunk(c, mem, src, len, total_chunks, win, i, 1, &resp, ack_payload, &got_ack);
-        if (err != FC_RUNTIME_OK)
-            return err;
-        if ((resp.flags & FC_RUNTIME_F_COMPLETE) != 0)
-            return FC_RUNTIME_OK;
+    while (!all_chunks_acked(acked, total_chunks) && recover_round < FC_RUNTIME_RECOVERY_MAX_ROUNDS) {
+        recover_round++;
+        for (i = 0; i < total_chunks; i++) {
+            if (acked[i])
+                continue;
+            err = send_write_chunk(c, mem, src, len, total_chunks, win, i, 1, &resp, ack_payload, &got_ack);
+            if (err != FC_RUNTIME_OK) {
+                free(acked);
+                return err;
+            }
+            if (got_ack && (resp.flags & FC_RUNTIME_F_ACK) != 0 && resp.data_len > 0) {
+                if (parse_sack_ext(ack_payload, resp.data_len, &sack) == FC_RUNTIME_OK)
+                    mark_acked_by_sack(acked, total_chunks, &sack);
+            }
+            if ((resp.flags & FC_RUNTIME_F_COMPLETE) != 0) {
+                free(acked);
+                return FC_RUNTIME_OK;
+            }
+        }
     }
 
-    return FC_RUNTIME_OK;
+    err = all_chunks_acked(acked, total_chunks) ? FC_RUNTIME_OK : FC_RUNTIME_ENOTFOUND;
+    free(acked);
+    return err;
 }
 
 int fc_runtime_client_read(struct fc_runtime_client *c,
@@ -360,7 +453,7 @@ int fc_runtime_client_read(struct fc_runtime_client *c,
     req.region_id = mem->region_id;
     req.generation = mem->generation;
 
-    err = runtime_exchange(c, &req, NULL, &resp, out, 1);
+    err = runtime_exchange_retry(c, &req, NULL, &resp, out, 1, FC_RUNTIME_RTO_MAX_RETRY);
     if (err != FC_RUNTIME_OK)
         return err;
     if (resp.data_len != len)
@@ -391,7 +484,7 @@ int fc_runtime_client_free(struct fc_runtime_client *c,
     req.region_id = mem->region_id;
     req.generation = mem->generation;
 
-    err = runtime_exchange(c, &req, NULL, &resp, NULL, 1);
+    err = runtime_exchange_retry(c, &req, NULL, &resp, NULL, 1, FC_RUNTIME_RTO_MAX_RETRY);
     if (err != FC_RUNTIME_OK)
         return err;
     return FC_RUNTIME_OK;
