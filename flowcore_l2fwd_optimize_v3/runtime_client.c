@@ -79,6 +79,12 @@ static int runtime_exchange(struct fc_runtime_client *c,
 
     memcpy(resp_h, rx, sizeof(*resp_h));
     hdr_ntoh(resp_h);
+    if (resp_h->magic != FC_RUNTIME_MAGIC || resp_h->version != FC_RUNTIME_VERSION)
+        return FC_RUNTIME_ENOTFOUND;
+    if (resp_h->req_id != req_h->req_id ||
+        resp_h->opcode != req_h->opcode ||
+        resp_h->session_id != req_h->session_id)
+        return FC_RUNTIME_ENOTFOUND;
     if (resp_data && resp_h->data_len > 0 && resp_h->data_len <= FC_RUNTIME_DATA_MAX)
         memcpy(resp_data, rx + FC_RUNTIME_HDR_LEN, resp_h->data_len);
 
