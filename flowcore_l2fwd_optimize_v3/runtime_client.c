@@ -69,7 +69,10 @@ static int runtime_exchange(struct fc_runtime_client *c,
     if (req_data)
         memcpy(tx + FC_RUNTIME_HDR_LEN, req_data, FC_RUNTIME_DATA_MAX);
 
-    err = c->exchange(tx, FC_RUNTIME_PAYLOAD_LEN, rx, &rx_len, c->timeout_ms, c->arg);
+    err = c->exchange(tx, FC_RUNTIME_PAYLOAD_LEN,
+                      expect_resp ? rx : NULL,
+                      expect_resp ? &rx_len : NULL,
+                      c->timeout_ms, c->arg);
     if (err != 0)
         return err;
 
