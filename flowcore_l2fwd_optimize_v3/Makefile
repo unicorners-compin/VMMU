@@ -1,0 +1,82 @@
+# 编译器定义
+CC = gcc
+
+# --- 变量定义 ---
+# 主程序名称
+APP = l2fwd-plugin-host
+# 插件名称
+PLUGIN = libnv12_patcher.so
+
+# 主程序的所有 .c 源文件对应的 .o 文件
+APP_OBJS = build/main.o build/srv6.o build/flowscore_proto.o build/runtime.o build/runtime_client.o
+# 插件的源文件更新为 .c 文件
+PLUGIN_OBJS = build/nv12_gray_patch.o
+
+# DPDK 的编译和链接标志 (通过 pkg-config 获取)
+DPDK_CFLAGS = $(shell pkg-config --cflags libdpdk)
+DPDK_LDFLAGS = $(shell pkg-config --libs libdpdk)
+
+# --- 编译标志 ---
+# CFLAGS for DPDK (给 .c 和 .so 文件用)
+CFLAGS += -O0 -g $(DPDK_CFLAGS)
+
+# LDFLAGS for DPDK (主程序链接用)
+# -ldl 是动态加载库 (dlopen) 所必需的
+LDFLAGS += $(DPDK_LDFLAGS) -ldl
+
+# --- 目标规则 ---
+
+# 默认目标：编译所有东西
+all: $(APP) $(PLUGIN)
+
+# --- 编译和链接插件 (.so) ---
+# 链接插件：依赖于它的 .o 文件
+$(PLUGIN): $(PLUGIN_OBJS)
+	@echo "Linking plugin: $@"
+	$(CC) -shared $^ -o $@
+
+# 编译插件的 .o 文件
+build/nv12_gray_patch.o: nv12_gray_patch.c nv12_gray_patch.h | build
+	@echo "Compiling C Plugin: $<"
+	# 为插件的 .o 文件编译添加 -fPIC 标志
+	$(CC) $(CFLAGS) -fPIC -c $< -o $@
+
+# --- 编译和链接主程序 (可执行文件) ---
+# 链接主程序：依赖于它所有的 .o 文件
+$(APP): $(APP_OBJS)
+	@echo "Linking application: $@"
+	$(CC) $^ -o $@ $(LDFLAGS)
+
+# 编译主程序的 .o 文件
+build/main.o: main.c nv12_gray_patch.h srv6.h flowscore_proto.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/srv6.o: srv6.c srv6.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/flowscore_proto.o: flowscore_proto.c flowscore_proto.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/runtime.o: runtime.c runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/runtime_client.o: runtime_client.c runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# --- 辅助规则 ---
+# 创建 build 目录
+build:
+	@mkdir -p $@
+
+# 清理生成的文件
+clean:
+	@echo "Cleaning project..."
+	rm -f $(APP) $(PLUGIN) build/*.o
+
+# 防止文件名与规则名冲突
+.PHONY: all clean build

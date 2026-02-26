@@ -1,0 +1,64 @@
+#ifndef __FLOWCORE_RUNTIME_H__
+#define __FLOWCORE_RUNTIME_H__
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define FC_RUNTIME_MAGIC 0x46524354u
+#define FC_RUNTIME_VERSION 1u
+
+#define FC_RUNTIME_PAYLOAD_LEN 1088u
+#define FC_RUNTIME_HDR_LEN 64u
+#define FC_RUNTIME_DATA_MAX (FC_RUNTIME_PAYLOAD_LEN - FC_RUNTIME_HDR_LEN)
+
+enum fc_runtime_opcode {
+    FC_RUNTIME_OP_REMOTE_MALLOC = 1,
+    FC_RUNTIME_OP_WRITE = 2,
+    FC_RUNTIME_OP_READ = 3,
+    FC_RUNTIME_OP_FREE = 4,
+};
+
+enum fc_runtime_flag {
+    FC_RUNTIME_F_ACK = 1u << 0,
+    FC_RUNTIME_F_COMPLETE = 1u << 1,
+};
+
+enum fc_runtime_status {
+    FC_RUNTIME_OK = 0,
+    FC_RUNTIME_EINVAL = 1,
+    FC_RUNTIME_ENOMEM = 2,
+    FC_RUNTIME_ENOTFOUND = 3,
+    FC_RUNTIME_ERANGE = 4,
+    FC_RUNTIME_ENOSPACE = 5,
+    FC_RUNTIME_EUNSUPPORTED = 6,
+};
+
+struct fc_runtime_hdr {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t opcode;
+    uint16_t flags;
+    uint32_t req_id;
+    uint32_t status;
+    uint8_t peer_ip[16];
+    uint64_t vaddr;
+    uint32_t offset;
+    uint32_t size;
+    uint32_t region_id;
+    uint16_t generation;
+    uint16_t chunk_id;
+    uint16_t total_chunks;
+    uint16_t data_len;
+    uint16_t ack_window;
+    uint16_t reserved;
+} __attribute__((packed));
+
+int fc_runtime_init(size_t heap_bytes, uint64_t base_offset);
+void fc_runtime_fini(void);
+
+bool fc_runtime_is_packet(const uint8_t *payload, uint16_t payload_len);
+/* return 1: reply this packet; return 0: no immediate reply */
+int fc_runtime_handle(uint8_t *payload, uint16_t payload_len);
+
+#endif
