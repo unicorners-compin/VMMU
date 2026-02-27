@@ -44,6 +44,15 @@ struct fc_runtime_remote_mem {
     uint16_t ack_window;
 };
 
+struct fc_runtime_query_result {
+    uint32_t contiguous_chunks;
+    uint32_t received_chunks;
+    uint32_t region_size;
+    uint16_t total_chunks;
+    uint16_t highest_seen_chunk;
+    uint16_t epoch_id_echo;
+};
+
 int fc_runtime_client_init(struct fc_runtime_client *c,
                            fc_runtime_exchange_fn fn,
                            void *arg,
@@ -65,6 +74,11 @@ int fc_runtime_client_remote_write_unreliable(struct fc_runtime_client *c,
                                               const struct fc_runtime_remote_mem *mem,
                                               const uint8_t *src,
                                               uint32_t len);
+int fc_runtime_client_remote_write_chunk_unreliable(struct fc_runtime_client *c,
+                                                    const struct fc_runtime_remote_mem *mem,
+                                                    const uint8_t *src,
+                                                    uint32_t len,
+                                                    uint16_t chunk_id);
 
 int fc_runtime_client_remote_read(struct fc_runtime_client *c,
                                   const struct fc_runtime_remote_mem *mem,
@@ -74,6 +88,14 @@ int fc_runtime_client_remote_read(struct fc_runtime_client *c,
 
 int fc_runtime_client_remote_free(struct fc_runtime_client *c,
                                   const struct fc_runtime_remote_mem *mem);
+int fc_runtime_client_remote_commit(struct fc_runtime_client *c,
+                                    const struct fc_runtime_remote_mem *mem,
+                                    uint16_t epoch_id,
+                                    uint16_t end_chunk,
+                                    uint32_t *contiguous_chunks);
+int fc_runtime_client_remote_query(struct fc_runtime_client *c,
+                                   const struct fc_runtime_remote_mem *mem,
+                                   struct fc_runtime_query_result *out);
 
 int fc_runtime_client_write(struct fc_runtime_client *c,
                             const struct fc_runtime_remote_mem *mem,

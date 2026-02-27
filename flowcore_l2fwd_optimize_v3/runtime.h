@@ -20,6 +20,8 @@ enum fc_runtime_opcode {
     FC_RUNTIME_OP_READ = 3,
     FC_RUNTIME_OP_FREE = 4,
     FC_RUNTIME_OP_WRITE_UNRELIABLE = 5,
+    FC_RUNTIME_OP_COMMIT = 6,
+    FC_RUNTIME_OP_QUERY = 7,
 };
 
 enum fc_runtime_flag {

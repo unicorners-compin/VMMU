@@ -21,6 +21,8 @@
 #define FC_RUNTIME_REQ_WINDOW 1024
 #define FC_RUNTIME_REQ_BITMAP_U64 (FC_RUNTIME_REQ_WINDOW / 64)
 #define FC_RUNTIME_DOORBELL_SOCK_ENV "FC_DOORBELL_SOCK"
+#define FC_RUNTIME_BITMAP_BLOCK_BITS (FC_RUNTIME_DATA_MAX * 8u)
+#define FC_RUNTIME_BITMAP_BLOCK_BYTES FC_RUNTIME_DATA_MAX
 
 typedef struct fc_runtime_block {
     uint64_t start;
@@ -60,10 +62,22 @@ static uint32_t g_block_num;
 static fc_runtime_region_t g_regions[FC_RUNTIME_MAX_REGIONS];
 static uint32_t g_next_region_id = 1;
 static fc_runtime_session_t g_sessions[FC_RUNTIME_MAX_SESSIONS];
+static int g_runtime_env_inited = 0;
+static int g_skip_bitmap_track = 0;
+static int g_skip_shadow_bitmap = 0;
 
 static uint64_t align_up_u64(uint64_t v, uint64_t align)
 {
     return (v + align - 1) & ~(align - 1);
+}
+
+static void runtime_init_env_once(void)
+{
+    if (g_runtime_env_inited)
+        return;
+    g_skip_bitmap_track = getenv("FC_SKIP_BITMAP_TRACK") ? 1 : 0;
+    g_skip_shadow_bitmap = getenv("FC_SKIP_SHADOW_BITMAP") ? 1 : 0;
+    g_runtime_env_inited = 1;
 }
 
 static int blocks_insert(uint32_t idx, fc_runtime_block_t b)
@@ -435,6 +449,30 @@ static uint16_t build_write_ack_ext(const fc_runtime_region_t *r, uint8_t *data)
     return used_len;
 }
 
+static void update_shadow_bitmap(fc_runtime_region_t *r, uint32_t data_bytes, uint16_t chunk_id)
+{
+    uint64_t bitmap_base;
+    uint32_t block_id;
+    uint32_t bit_id;
+    uint64_t shadow_off;
+    uint8_t *shadow_ptr = NULL;
+
+    if (!r || data_bytes == 0)
+        return;
+
+    bitmap_base = align_up_u64((uint64_t)data_bytes, FC_RUNTIME_DATA_MAX);
+    block_id = (uint32_t)chunk_id / FC_RUNTIME_BITMAP_BLOCK_BITS;
+    bit_id = (uint32_t)chunk_id % FC_RUNTIME_BITMAP_BLOCK_BITS;
+    shadow_off = bitmap_base + (uint64_t)block_id * FC_RUNTIME_BITMAP_BLOCK_BYTES;
+    if (shadow_off + FC_RUNTIME_BITMAP_BLOCK_BYTES > r->size)
+        return;
+
+    if (vaddr_to_ptr(r->vaddr + shadow_off, FC_RUNTIME_BITMAP_BLOCK_BYTES, &shadow_ptr) != FC_RUNTIME_OK)
+        return;
+
+    shadow_ptr[bit_id / 8u] |= (uint8_t)(1u << (bit_id % 8u));
+}
+
 static void send_doorbell(const fc_runtime_region_t *r)
 {
     const char *sock_path = getenv(FC_RUNTIME_DOORBELL_SOCK_ENV);
@@ -639,6 +677,32 @@ static int validate_free_req(const struct fc_runtime_hdr *h)
     return FC_RUNTIME_OK;
 }
 
+static int validate_commit_req(const struct fc_runtime_hdr *h)
+{
+    if (!h)
+        return FC_RUNTIME_EINVAL;
+    if ((h->flags & FC_RUNTIME_F_ACK) == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->region_id == 0 || h->generation == 0 || h->size == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->data_len != 0)
+        return FC_RUNTIME_EINVAL;
+    return FC_RUNTIME_OK;
+}
+
+static int validate_query_req(const struct fc_runtime_hdr *h)
+{
+    if (!h)
+        return FC_RUNTIME_EINVAL;
+    if ((h->flags & FC_RUNTIME_F_ACK) == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->region_id == 0 || h->generation == 0 || h->size == 0)
+        return FC_RUNTIME_EINVAL;
+    if (h->data_len != 0 || h->offset != 0 || h->chunk_id != 0 || h->total_chunks != 0)
+        return FC_RUNTIME_EINVAL;
+    return FC_RUNTIME_OK;
+}
+
 static int validate_opcode_req(const struct fc_runtime_hdr *h)
 {
     switch (h->opcode) {
@@ -652,6 +716,10 @@ static int validate_opcode_req(const struct fc_runtime_hdr *h)
         return validate_read_req(h);
     case FC_RUNTIME_OP_FREE:
         return validate_free_req(h);
+    case FC_RUNTIME_OP_COMMIT:
+        return validate_commit_req(h);
+    case FC_RUNTIME_OP_QUERY:
+        return validate_query_req(h);
     default:
         return FC_RUNTIME_EUNSUPPORTED;
     }
@@ -734,6 +802,7 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
 
     if (h.magic != FC_RUNTIME_MAGIC || h.version != FC_RUNTIME_VERSION)
         return 0;
+    runtime_init_env_once();
 
     h.status = FC_RUNTIME_OK;
     if (h.session_id == 0) {
@@ -816,7 +885,9 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
             break;
         }
-        if (memcmp(r->peer_ip, h.peer_ip, 16) != 0 || r->vaddr != h.vaddr || r->size != h.size) {
+        if (memcmp(r->peer_ip, h.peer_ip, 16) != 0 || r->vaddr != h.vaddr ||
+            (h.opcode == FC_RUNTIME_OP_WRITE && r->size != h.size) ||
+            (h.opcode == FC_RUNTIME_OP_WRITE_UNRELIABLE && h.size > r->size)) {
             h.status = FC_RUNTIME_EINVAL;
             send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
             break;
@@ -844,10 +915,13 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
         else
             memcpy(mem_ptr, data, h.data_len);
 
-        if (r->bitmap && h.chunk_id < r->total_chunks && !bitmap_test(r->bitmap, h.chunk_id)) {
+        if (!g_skip_bitmap_track &&
+            r->bitmap && h.chunk_id < r->total_chunks && !bitmap_test(r->bitmap, h.chunk_id)) {
             bitmap_set(r->bitmap, h.chunk_id);
             r->received_chunks++;
         }
+        if (!g_skip_shadow_bitmap && h.opcode == FC_RUNTIME_OP_WRITE_UNRELIABLE)
+            update_shadow_bitmap(r, h.size, h.chunk_id);
 
         if (h.opcode == FC_RUNTIME_OP_WRITE && (h.flags & FC_RUNTIME_F_ACK) != 0)
             send_ack = 1;
@@ -907,6 +981,64 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
         h.flags |= FC_RUNTIME_F_ACK;
         send_ack = 1;
         break;
+
+    case FC_RUNTIME_OP_COMMIT: {
+        uint16_t contiguous;
+        uint16_t highest;
+        r = region_find(h.region_id, h.generation);
+        if (!r) {
+            h.status = FC_RUNTIME_ENOTFOUND;
+            send_ack = 1;
+            break;
+        }
+        if (memcmp(r->peer_ip, h.peer_ip, 16) != 0 || r->vaddr != h.vaddr || h.size != r->size) {
+            h.status = FC_RUNTIME_EINVAL;
+            send_ack = 1;
+            break;
+        }
+        contiguous = region_cumulative_ack(r);
+        highest = region_highest_seen(r);
+        if (h.chunk_id >= r->total_chunks || h.chunk_id + 1u > contiguous)
+            h.status = FC_RUNTIME_ERANGE;
+        h.offset = contiguous;
+        h.chunk_id = highest;
+        h.total_chunks = r->total_chunks;
+        h.ack_window = r->received_chunks;
+        h.size = (uint32_t)r->size;
+        if (r->total_chunks != 0 && contiguous >= r->total_chunks && !r->doorbelled) {
+            send_doorbell(r);
+            r->doorbelled = 1;
+        }
+        h.flags |= FC_RUNTIME_F_ACK;
+        send_ack = 1;
+        break;
+    }
+
+    case FC_RUNTIME_OP_QUERY: {
+        uint16_t contiguous;
+        uint16_t highest;
+        r = region_find(h.region_id, h.generation);
+        if (!r) {
+            h.status = FC_RUNTIME_ENOTFOUND;
+            send_ack = 1;
+            break;
+        }
+        if (memcmp(r->peer_ip, h.peer_ip, 16) != 0 || r->vaddr != h.vaddr || h.size != r->size) {
+            h.status = FC_RUNTIME_EINVAL;
+            send_ack = 1;
+            break;
+        }
+        contiguous = region_cumulative_ack(r);
+        highest = region_highest_seen(r);
+        h.offset = contiguous;
+        h.chunk_id = highest;
+        h.total_chunks = r->total_chunks;
+        h.ack_window = r->received_chunks;
+        h.size = (uint32_t)r->size;
+        h.flags |= FC_RUNTIME_F_ACK;
+        send_ack = 1;
+        break;
+    }
 
     case FC_RUNTIME_OP_FREE:
         r = region_find(h.region_id, h.generation);

@@ -479,6 +479,31 @@ int fc_runtime_client_remote_write_unreliable(struct fc_runtime_client *c,
     return FC_RUNTIME_OK;
 }
 
+int fc_runtime_client_remote_write_chunk_unreliable(struct fc_runtime_client *c,
+                                                    const struct fc_runtime_remote_mem *mem,
+                                                    const uint8_t *src,
+                                                    uint32_t len,
+                                                    uint16_t chunk_id)
+{
+    uint16_t total_chunks;
+    uint16_t win;
+    int err;
+
+    if (!c || !mem || !src || len == 0)
+        return FC_RUNTIME_EINVAL;
+    if (len > mem->size)
+        return FC_RUNTIME_ERANGE;
+
+    total_chunks = (uint16_t)((len + FC_RUNTIME_DATA_MAX - 1) / FC_RUNTIME_DATA_MAX);
+    if (chunk_id >= total_chunks)
+        return FC_RUNTIME_EINVAL;
+    win = mem->ack_window == 0 ? 64 : mem->ack_window;
+
+    err = send_write_chunk(c, mem, src, len, total_chunks, win, FC_RUNTIME_OP_WRITE_UNRELIABLE,
+                           chunk_id, 0, NULL, NULL, NULL);
+    return err;
+}
+
 int fc_runtime_client_remote_read(struct fc_runtime_client *c,
                                   const struct fc_runtime_remote_mem *mem,
                                   uint32_t offset,
@@ -542,6 +567,80 @@ int fc_runtime_client_remote_free(struct fc_runtime_client *c,
     err = runtime_exchange_retry(c, &req, NULL, &resp, NULL, 1, FC_RUNTIME_RTO_MAX_RETRY);
     if (err != FC_RUNTIME_OK)
         return err;
+    return FC_RUNTIME_OK;
+}
+
+int fc_runtime_client_remote_commit(struct fc_runtime_client *c,
+                                    const struct fc_runtime_remote_mem *mem,
+                                    uint16_t epoch_id,
+                                    uint16_t end_chunk,
+                                    uint32_t *contiguous_chunks)
+{
+    struct fc_runtime_hdr req;
+    struct fc_runtime_hdr resp;
+    int err;
+
+    if (!c || !mem)
+        return FC_RUNTIME_EINVAL;
+
+    memset(&req, 0, sizeof(req));
+    req.magic = FC_RUNTIME_MAGIC;
+    req.version = FC_RUNTIME_VERSION;
+    req.opcode = FC_RUNTIME_OP_COMMIT;
+    req.flags = FC_RUNTIME_F_ACK;
+    req.req_id = c->req_seq++;
+    req.session_id = mem->session_id;
+    memcpy(req.peer_ip, mem->peer_ip, 16);
+    req.vaddr = mem->vaddr;
+    req.size = mem->size;
+    req.region_id = mem->region_id;
+    req.generation = mem->generation;
+    req.chunk_id = end_chunk;
+    req.ack_window = epoch_id;
+
+    err = runtime_exchange_retry(c, &req, NULL, &resp, NULL, 1, FC_RUNTIME_RTO_MAX_RETRY);
+    if (err != FC_RUNTIME_OK)
+        return err;
+    if (contiguous_chunks)
+        *contiguous_chunks = resp.offset;
+    return FC_RUNTIME_OK;
+}
+
+int fc_runtime_client_remote_query(struct fc_runtime_client *c,
+                                   const struct fc_runtime_remote_mem *mem,
+                                   struct fc_runtime_query_result *out)
+{
+    struct fc_runtime_hdr req;
+    struct fc_runtime_hdr resp;
+    int err;
+
+    if (!c || !mem || !out)
+        return FC_RUNTIME_EINVAL;
+
+    memset(&req, 0, sizeof(req));
+    req.magic = FC_RUNTIME_MAGIC;
+    req.version = FC_RUNTIME_VERSION;
+    req.opcode = FC_RUNTIME_OP_QUERY;
+    req.flags = FC_RUNTIME_F_ACK;
+    req.req_id = c->req_seq++;
+    req.session_id = mem->session_id;
+    memcpy(req.peer_ip, mem->peer_ip, 16);
+    req.vaddr = mem->vaddr;
+    req.size = mem->size;
+    req.region_id = mem->region_id;
+    req.generation = mem->generation;
+
+    err = runtime_exchange_retry(c, &req, NULL, &resp, NULL, 1, FC_RUNTIME_RTO_MAX_RETRY);
+    if (err != FC_RUNTIME_OK)
+        return err;
+
+    memset(out, 0, sizeof(*out));
+    out->contiguous_chunks = resp.offset;
+    out->received_chunks = resp.ack_window;
+    out->region_size = resp.size;
+    out->total_chunks = resp.total_chunks;
+    out->highest_seen_chunk = resp.chunk_id;
+    out->epoch_id_echo = 0;
     return FC_RUNTIME_OK;
 }
 
