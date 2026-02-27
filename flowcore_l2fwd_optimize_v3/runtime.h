@@ -27,6 +27,7 @@ enum fc_runtime_opcode {
 enum fc_runtime_flag {
     FC_RUNTIME_F_ACK = 1u << 0,
     FC_RUNTIME_F_COMPLETE = 1u << 1,
+    FC_RUNTIME_F_EPOCH_LAST = 1u << 2,
 };
 
 enum fc_runtime_status {

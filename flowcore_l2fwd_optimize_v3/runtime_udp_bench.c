@@ -67,6 +67,7 @@ struct commit_dual_shared {
     uint16_t total_chunks;
     uint32_t commit_interval;
     uint32_t query_interval;
+    uint64_t epoch_bytes;
     atomic_uint produced_rounds;
     atomic_int tx_done;
     atomic_int ctrl_err;
@@ -243,7 +244,9 @@ static void *commit_ctrl_thread_main(void *arg)
             continue;
         }
 
-        if ((next_round % s->commit_interval) == 0) {
+        if ((s->epoch_bytes > 0 &&
+             (((uint64_t)(next_round + 1) * (uint64_t)s->payload_bytes) % s->epoch_bytes) == 0) ||
+            (s->epoch_bytes == 0 && (next_round % s->commit_interval) == 0)) {
             uint64_t retry_before = s->ctrl_client->stat_retry;
             s->ctrl_client->req_seq = atomic_fetch_add_explicit(&s->req_seq, 1u, memory_order_relaxed);
             err = fc_runtime_client_remote_commit(s->ctrl_client, &s->mem, (uint16_t)(next_round & 0xffffu),
@@ -301,6 +304,28 @@ static int create_udp_socket(const char *peer_ip_str, int port)
         return -1;
     }
     return fd;
+}
+
+static int verify_remote_payload(struct fc_runtime_client *c,
+                                 const struct fc_runtime_remote_mem *mem,
+                                 const uint8_t *expected,
+                                 uint32_t len)
+{
+    uint8_t tmp[FC_RUNTIME_DATA_MAX];
+    uint32_t off = 0;
+    int err;
+    while (off < len) {
+        uint32_t n = len - off;
+        if (n > FC_RUNTIME_DATA_MAX)
+            n = FC_RUNTIME_DATA_MAX;
+        err = fc_runtime_client_remote_read(c, mem, off, n, tmp);
+        if (err != FC_RUNTIME_OK)
+            return err;
+        if (memcmp(tmp, expected + off, n) != 0)
+            return FC_RUNTIME_ERANGE;
+        off += n;
+    }
+    return FC_RUNTIME_OK;
 }
 
 static double now_sec(void)
@@ -482,8 +507,10 @@ int main(int argc, char **argv)
     int commit_dual = 0;
     int single_alloc = 0;
     int commit_query = 0;
+    int strict_verify = 0;
     uint32_t commit_interval = 1;
     uint32_t query_interval = 16;
+    uint64_t epoch_bytes = 0;
     uint16_t pull_verify_max = FC_PULL_VERIFY_MAX_DEFAULT;
     int fd;
     struct sockaddr_in peer;
@@ -508,6 +535,7 @@ int main(int argc, char **argv)
     uint64_t retry_write = 0;
     uint64_t retry_commit = 0;
     uint64_t retry_query = 0;
+    uint64_t bytes_since_commit = 0;
     if (getenv("FC_UDP_BENCH_DEBUG"))
         g_udp_debug = 1;
     if (getenv("FC_UNRELIABLE_WRITE"))
@@ -524,6 +552,8 @@ int main(int argc, char **argv)
         single_alloc = 1;
     if (getenv("FC_COMMIT_QUERY"))
         commit_query = 1;
+    if (getenv("FC_STRICT_VERIFY"))
+        strict_verify = 1;
     if (getenv("FC_COMMIT_INTERVAL")) {
         long v = strtol(getenv("FC_COMMIT_INTERVAL"), NULL, 10);
         if (v >= 1 && v <= 1000000)
@@ -533,6 +563,11 @@ int main(int argc, char **argv)
         long v = strtol(getenv("FC_QUERY_INTERVAL"), NULL, 10);
         if (v >= 1 && v <= 1000000)
             query_interval = (uint32_t)v;
+    }
+    if (getenv("FC_EPOCH_BYTES")) {
+        unsigned long long v = strtoull(getenv("FC_EPOCH_BYTES"), NULL, 10);
+        if (v >= FC_RUNTIME_DATA_MAX && v <= (1ull << 34))
+            epoch_bytes = (uint64_t)v;
     }
     if (getenv("FC_PULL_VERIFY_MAX")) {
         long v = strtol(getenv("FC_PULL_VERIFY_MAX"), NULL, 10);
@@ -671,6 +706,7 @@ int main(int argc, char **argv)
         cq.total_chunks = (uint16_t)((payload_bytes + FC_RUNTIME_DATA_MAX - 1) / FC_RUNTIME_DATA_MAX);
         cq.commit_interval = commit_interval;
         cq.query_interval = query_interval;
+        cq.epoch_bytes = epoch_bytes;
         atomic_init(&cq.produced_rounds, 0);
         atomic_init(&cq.tx_done, 0);
         atomic_init(&cq.ctrl_err, FC_RUNTIME_OK);
@@ -922,16 +958,22 @@ int main(int argc, char **argv)
                 uint32_t contiguous = 0;
                 struct fc_runtime_query_result qr;
                 uint16_t total_chunks = (uint16_t)((payload_bytes + FC_RUNTIME_DATA_MAX - 1) / FC_RUNTIME_DATA_MAX);
-                int do_commit = (((uint32_t)i % commit_interval) == 0);
+                int do_commit;
                 uint64_t retry_before = c.stat_retry;
                 err = fc_runtime_client_remote_write_unreliable(&c, &m, src, payload_bytes);
                 retry_write += (c.stat_retry - retry_before);
+                if (err == FC_RUNTIME_OK)
+                    bytes_since_commit += payload_bytes;
+                do_commit = (epoch_bytes > 0) ? (bytes_since_commit >= epoch_bytes)
+                                              : (((uint32_t)i % commit_interval) == 0);
                 if (err == FC_RUNTIME_OK && do_commit) {
                     retry_before = c.stat_retry;
                     err = fc_runtime_client_remote_commit(&c, &m, (uint16_t)(i & 0xffffu),
                                                           (uint16_t)(total_chunks == 0 ? 0 : (total_chunks - 1)),
                                                           &contiguous);
                     retry_commit += (c.stat_retry - retry_before);
+                    if (err == FC_RUNTIME_OK && epoch_bytes > 0)
+                        bytes_since_commit = 0;
                 }
                 if (err == FC_RUNTIME_ERANGE || err == FC_RUNTIME_ENOTFOUND) {
                     commit_soft_fail++;
@@ -945,6 +987,9 @@ int main(int argc, char **argv)
                         commit_soft_fail++;
                         err = FC_RUNTIME_OK;
                     }
+                }
+                if (err == FC_RUNTIME_OK && strict_verify) {
+                    err = verify_remote_payload(&c, &m, src, payload_bytes);
                 }
             } else {
                 err = unreliable ?
@@ -971,6 +1016,10 @@ int main(int argc, char **argv)
         }
         total_payload += payload_bytes;
         total_payload_pkts += ((uint64_t)payload_bytes + FC_RUNTIME_DATA_MAX - 1) / FC_RUNTIME_DATA_MAX;
+        if (strict_verify) {
+            for (uint32_t si = 0; si < payload_bytes; si++)
+                src[si] = (uint8_t)((si + (uint32_t)(i + 1)) & 0xff);
+        }
     }
     end = now_sec();
     rounds = i;
@@ -998,6 +1047,8 @@ after_rounds:
                                                                       : "commit_query(write+commit+query)")
                                                        : (unreliable ? "unreliable_write(no-ack)" : "reliable_write")));
     printf("alloc strategy: %s\n", single_alloc ? "single_malloc_final_free" : "malloc_free_per_round");
+    if (commit_query)
+        printf("commit trigger: %s\n", epoch_bytes > 0 ? "epoch_bytes" : "round_interval");
     printf("wire observed: tx_pkts=%" PRIu64 " rx_pkts=%" PRIu64 " tx=%.3f Gbps rx=%.3f Gbps\n",
            xctx.tx_pkts, xctx.rx_pkts,
            (double)xctx.tx_bytes * 8.0 / dur / 1e9,

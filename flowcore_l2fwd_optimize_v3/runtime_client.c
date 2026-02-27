@@ -162,6 +162,8 @@ static int send_write_chunk(struct fc_runtime_client *c,
     req.total_chunks = total_chunks;
     req.data_len = (uint16_t)n;
     req.ack_window = win;
+    if (off + n == len)
+        req.flags |= FC_RUNTIME_F_EPOCH_LAST;
 
     need_ack = (opcode == FC_RUNTIME_OP_WRITE) &&
                (force_ack || (((chunk_id + 1u) % win) == 0u) || (off + n == len));

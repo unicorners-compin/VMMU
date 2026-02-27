@@ -40,8 +40,11 @@ typedef struct fc_runtime_region {
     uint16_t total_chunks;
     uint16_t ack_window;
     uint16_t received_chunks;
+    uint16_t expected_chunks;
+    uint16_t highest_seen_chunk;
     uint8_t *bitmap;
     uint8_t doorbelled;
+    uint8_t epoch_last_seen;
 } fc_runtime_region_t;
 
 typedef struct fc_runtime_session {
@@ -529,6 +532,8 @@ static int region_alloc(const uint8_t peer_ip[16], uint64_t vaddr, uint64_t size
             r->generation = 1;
 
         r->total_chunks = total_chunks;
+        r->expected_chunks = total_chunks;
+        r->highest_seen_chunk = 0;
         r->ack_window = ack_window == 0 ? 64 : ack_window;
         if (total_chunks > 0) {
             r->bitmap = rte_zmalloc("fc_rt_bitmap", bitmap_bytes(total_chunks), FC_RUNTIME_ALIGN);
@@ -894,6 +899,8 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
         }
         if (h.total_chunks != 0)
             r->total_chunks = h.total_chunks;
+        if (h.total_chunks != 0)
+            r->expected_chunks = h.total_chunks;
         if (h.ack_window != 0)
             r->ack_window = h.ack_window;
 
@@ -919,6 +926,12 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             r->bitmap && h.chunk_id < r->total_chunks && !bitmap_test(r->bitmap, h.chunk_id)) {
             bitmap_set(r->bitmap, h.chunk_id);
             r->received_chunks++;
+        }
+        if (h.chunk_id > r->highest_seen_chunk)
+            r->highest_seen_chunk = h.chunk_id;
+        if ((h.flags & FC_RUNTIME_F_EPOCH_LAST) != 0 ||
+            (r->expected_chunks != 0 && h.chunk_id + 1u >= r->expected_chunks)) {
+            r->epoch_last_seen = 1;
         }
         if (!g_skip_shadow_bitmap && h.opcode == FC_RUNTIME_OP_WRITE_UNRELIABLE)
             update_shadow_bitmap(r, h.size, h.chunk_id);
@@ -996,9 +1009,10 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             send_ack = 1;
             break;
         }
-        contiguous = region_cumulative_ack(r);
-        highest = region_highest_seen(r);
-        if (h.chunk_id >= r->total_chunks || h.chunk_id + 1u > contiguous)
+        contiguous = (r->epoch_last_seen && r->expected_chunks != 0 &&
+                      r->received_chunks >= r->expected_chunks) ? r->expected_chunks : 0;
+        highest = r->highest_seen_chunk;
+        if (h.chunk_id >= r->total_chunks || (contiguous != 0 && h.chunk_id + 1u > contiguous))
             h.status = FC_RUNTIME_ERANGE;
         h.offset = contiguous;
         h.chunk_id = highest;
@@ -1028,8 +1042,9 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             send_ack = 1;
             break;
         }
-        contiguous = region_cumulative_ack(r);
-        highest = region_highest_seen(r);
+        contiguous = (r->epoch_last_seen && r->expected_chunks != 0 &&
+                      r->received_chunks >= r->expected_chunks) ? r->expected_chunks : 0;
+        highest = r->highest_seen_chunk;
         h.offset = contiguous;
         h.chunk_id = highest;
         h.total_chunks = r->total_chunks;
