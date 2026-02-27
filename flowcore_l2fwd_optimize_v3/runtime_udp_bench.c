@@ -146,6 +146,10 @@ static int udp_exchange(const uint8_t *tx_payload,
     if (!rx_payload || !rx_len) {
         return 0;
     }
+    if (timeout_ms == 0) {
+        *rx_len = 0;
+        return 0;
+    }
 
     deadline = now_sec() + (double)(timeout_ms ? timeout_ms : ctx->timeout_ms) / 1000.0;
     pfd.fd = ctx->fd;
@@ -204,6 +208,7 @@ int main(int argc, char **argv)
     int rounds = 20;
     uint16_t ack_window = 64;
     int duration_sec = 0;
+    int unreliable = 0;
     int fd;
     struct sockaddr_in peer;
     struct udp_exchange_ctx xctx;
@@ -222,6 +227,8 @@ int main(int argc, char **argv)
     uint64_t retx_total;
     if (getenv("FC_UDP_BENCH_DEBUG"))
         g_udp_debug = 1;
+    if (getenv("FC_UNRELIABLE_WRITE"))
+        unreliable = 1;
 
     if (argc > 1)
         peer_ip_str = argv[1];
@@ -303,7 +310,9 @@ int main(int argc, char **argv)
             close(fd);
             return 7;
         }
-        err = fc_runtime_client_write(&c, &m, src, payload_bytes);
+        err = unreliable ?
+              fc_runtime_client_remote_write_unreliable(&c, &m, src, payload_bytes) :
+              fc_runtime_client_write(&c, &m, src, payload_bytes);
         if (err != FC_RUNTIME_OK) {
             printf("FAIL: write round=%d err=%d\n", i, err);
             fc_runtime_client_free(&c, &m);
@@ -330,6 +339,7 @@ int main(int argc, char **argv)
     printf("payload throughput: %.3f Gbps, %.3f Mpps(payload-pkt)\n",
            (double)total_payload * 8.0 / dur / 1e9,
            (double)total_payload_pkts / dur / 1e6);
+    printf("mode: %s\n", unreliable ? "unreliable_write(no-ack)" : "reliable_write");
     printf("wire observed: tx_pkts=%" PRIu64 " rx_pkts=%" PRIu64 " tx=%.3f Gbps rx=%.3f Gbps\n",
            xctx.tx_pkts, xctx.rx_pkts,
            (double)xctx.tx_bytes * 8.0 / dur / 1e9,

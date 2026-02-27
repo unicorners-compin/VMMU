@@ -70,9 +70,9 @@ static int runtime_exchange(struct fc_runtime_client *c,
         memcpy(tx + FC_RUNTIME_HDR_LEN, req_data, FC_RUNTIME_DATA_MAX);
 
     err = c->exchange(tx, FC_RUNTIME_PAYLOAD_LEN,
-                      expect_resp ? rx : NULL,
-                      expect_resp ? &rx_len : NULL,
-                      c->timeout_ms, c->arg);
+                      rx, &rx_len,
+                      expect_resp ? c->timeout_ms : 0,
+                      c->arg);
     if (err != 0)
         return err;
 
@@ -125,6 +125,7 @@ static int send_write_chunk(struct fc_runtime_client *c,
                             uint32_t len,
                             uint16_t total_chunks,
                             uint16_t win,
+                            uint8_t opcode,
                             uint16_t chunk_id,
                             int force_ack,
                             struct fc_runtime_hdr *resp_h,
@@ -148,7 +149,7 @@ static int send_write_chunk(struct fc_runtime_client *c,
     memset(&req, 0, sizeof(req));
     req.magic = FC_RUNTIME_MAGIC;
     req.version = FC_RUNTIME_VERSION;
-    req.opcode = FC_RUNTIME_OP_WRITE;
+    req.opcode = opcode;
     req.req_id = c->req_seq++;
     req.session_id = mem->session_id;
     memcpy(req.peer_ip, mem->peer_ip, 16);
@@ -162,7 +163,8 @@ static int send_write_chunk(struct fc_runtime_client *c,
     req.data_len = (uint16_t)n;
     req.ack_window = win;
 
-    need_ack = force_ack || (((chunk_id + 1u) % win) == 0u) || (off + n == len);
+    need_ack = (opcode == FC_RUNTIME_OP_WRITE) &&
+               (force_ack || (((chunk_id + 1u) % win) == 0u) || (off + n == len));
     if (need_ack)
         req.flags |= FC_RUNTIME_F_ACK;
 
@@ -361,7 +363,8 @@ int fc_runtime_client_remote_write(struct fc_runtime_client *c,
         return FC_RUNTIME_ENOMEM;
 
     while (off < len) {
-        err = send_write_chunk(c, mem, src, len, total_chunks, win, chunk_id, 0, &resp, ack_payload, &got_ack);
+        err = send_write_chunk(c, mem, src, len, total_chunks, win, FC_RUNTIME_OP_WRITE,
+                               chunk_id, 0, &resp, ack_payload, &got_ack);
         if (err != FC_RUNTIME_OK) {
             free(acked);
             return err;
@@ -388,7 +391,8 @@ int fc_runtime_client_remote_write(struct fc_runtime_client *c,
                         if (sack_contains_chunk(&sack, miss))
                             continue;
                         c->stat_retx_fast++;
-                        err = send_write_chunk(c, mem, src, len, total_chunks, win, miss, 1, &resp, ack_payload, &got_ack);
+                        err = send_write_chunk(c, mem, src, len, total_chunks, win, FC_RUNTIME_OP_WRITE,
+                                               miss, 1, &resp, ack_payload, &got_ack);
                         if (err != FC_RUNTIME_OK) {
                             free(acked);
                             return err;
@@ -421,7 +425,8 @@ int fc_runtime_client_remote_write(struct fc_runtime_client *c,
             if (acked[i])
                 continue;
             c->stat_retx_recover++;
-            err = send_write_chunk(c, mem, src, len, total_chunks, win, i, 1, &resp, ack_payload, &got_ack);
+            err = send_write_chunk(c, mem, src, len, total_chunks, win, FC_RUNTIME_OP_WRITE,
+                                   i, 1, &resp, ack_payload, &got_ack);
             if (err != FC_RUNTIME_OK) {
                 free(acked);
                 return err;
@@ -440,6 +445,38 @@ int fc_runtime_client_remote_write(struct fc_runtime_client *c,
     err = all_chunks_acked(acked, total_chunks) ? FC_RUNTIME_OK : FC_RUNTIME_ENOTFOUND;
     free(acked);
     return err;
+}
+
+int fc_runtime_client_remote_write_unreliable(struct fc_runtime_client *c,
+                                              const struct fc_runtime_remote_mem *mem,
+                                              const uint8_t *src,
+                                              uint32_t len)
+{
+    uint16_t total_chunks;
+    uint16_t win;
+    uint16_t chunk_id = 0;
+    uint32_t off = 0;
+    int err;
+
+    if (!c || !mem || !src || len == 0)
+        return FC_RUNTIME_EINVAL;
+    if (len > mem->size)
+        return FC_RUNTIME_ERANGE;
+
+    total_chunks = (uint16_t)((len + FC_RUNTIME_DATA_MAX - 1) / FC_RUNTIME_DATA_MAX);
+    win = mem->ack_window == 0 ? 64 : mem->ack_window;
+
+    while (off < len) {
+        err = send_write_chunk(c, mem, src, len, total_chunks, win, FC_RUNTIME_OP_WRITE_UNRELIABLE,
+                               chunk_id, 0, NULL, NULL, NULL);
+        if (err != FC_RUNTIME_OK)
+            return err;
+        off += FC_RUNTIME_DATA_MAX;
+        if (off > len)
+            off = len;
+        chunk_id++;
+    }
+    return FC_RUNTIME_OK;
 }
 
 int fc_runtime_client_remote_read(struct fc_runtime_client *c,

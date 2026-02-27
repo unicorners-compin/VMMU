@@ -61,6 +61,10 @@ int fc_runtime_client_remote_write(struct fc_runtime_client *c,
                                    const struct fc_runtime_remote_mem *mem,
                                    const uint8_t *src,
                                    uint32_t len);
+int fc_runtime_client_remote_write_unreliable(struct fc_runtime_client *c,
+                                              const struct fc_runtime_remote_mem *mem,
+                                              const uint8_t *src,
+                                              uint32_t len);
 
 int fc_runtime_client_remote_read(struct fc_runtime_client *c,
                                   const struct fc_runtime_remote_mem *mem,

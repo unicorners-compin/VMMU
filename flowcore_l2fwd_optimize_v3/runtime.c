@@ -646,6 +646,8 @@ static int validate_opcode_req(const struct fc_runtime_hdr *h)
         return validate_remote_malloc_req(h);
     case FC_RUNTIME_OP_WRITE:
         return validate_write_req(h);
+    case FC_RUNTIME_OP_WRITE_UNRELIABLE:
+        return validate_write_req(h);
     case FC_RUNTIME_OP_READ:
         return validate_read_req(h);
     case FC_RUNTIME_OP_FREE:
@@ -807,15 +809,16 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
     }
 
     case FC_RUNTIME_OP_WRITE:
+    case FC_RUNTIME_OP_WRITE_UNRELIABLE:
         r = region_find(h.region_id, h.generation);
         if (!r) {
             h.status = FC_RUNTIME_ENOTFOUND;
-            send_ack = 1;
+            send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
             break;
         }
         if (memcmp(r->peer_ip, h.peer_ip, 16) != 0 || r->vaddr != h.vaddr || r->size != h.size) {
             h.status = FC_RUNTIME_EINVAL;
-            send_ack = 1;
+            send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
             break;
         }
         if (h.total_chunks != 0)
@@ -825,14 +828,14 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
 
         h.status = block_find_range(h.vaddr, h.offset + h.data_len, &blk_idx);
         if (h.status != FC_RUNTIME_OK) {
-            send_ack = 1;
+            send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
             break;
         }
 
         write_pos = h.vaddr + h.offset;
         h.status = vaddr_to_ptr(write_pos, h.data_len, &mem_ptr);
         if (h.status != FC_RUNTIME_OK) {
-            send_ack = 1;
+            send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
             break;
         }
 
@@ -846,17 +849,19 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             r->received_chunks++;
         }
 
-        if ((h.flags & FC_RUNTIME_F_ACK) != 0)
+        if (h.opcode == FC_RUNTIME_OP_WRITE && (h.flags & FC_RUNTIME_F_ACK) != 0)
             send_ack = 1;
 
-        if (r->total_chunks != 0 && r->received_chunks >= r->total_chunks) {
+        if (h.opcode == FC_RUNTIME_OP_WRITE &&
+            r->total_chunks != 0 && r->received_chunks >= r->total_chunks) {
             h.flags |= FC_RUNTIME_F_COMPLETE;
             send_ack = 1;
             if (!r->doorbelled) {
                 send_doorbell(r);
                 r->doorbelled = 1;
             }
-        } else if (r->ack_window != 0 &&
+        } else if (h.opcode == FC_RUNTIME_OP_WRITE &&
+                   r->ack_window != 0 &&
                    ((h.chunk_id + 1u) % r->ack_window == 0u)) {
             h.flags |= FC_RUNTIME_F_ACK;
             send_ack = 1;
@@ -864,7 +869,7 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
 
         h.size = r->size;
         h.total_chunks = r->total_chunks;
-        if (send_ack) {
+        if (h.opcode == FC_RUNTIME_OP_WRITE && send_ack) {
             memset(data, 0, FC_RUNTIME_DATA_MAX);
             h.data_len = build_write_ack_ext(r, data);
         } else {
