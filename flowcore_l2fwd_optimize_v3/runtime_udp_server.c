@@ -190,6 +190,7 @@ int main(int argc, char **argv)
             } else if (ctrl_cli_fd >= 0 && pfd[i].fd == ctrl_cli_fd) {
                 struct fc_ctrl_tcp_req req;
                 struct fc_ctrl_tcp_resp resp;
+                struct fc_runtime_ctrl_result out;
                 ssize_t n = recv(ctrl_cli_fd, &req, sizeof(req), MSG_WAITALL);
                 if (n != (ssize_t)sizeof(req)) {
                     close(ctrl_cli_fd);
@@ -200,10 +201,26 @@ int main(int argc, char **argv)
                 resp.magic = FC_CTRL_TCP_MAGIC;
                 resp.version = FC_CTRL_TCP_VERSION;
                 resp.op = req.op;
-                resp.status = (req.magic == FC_CTRL_TCP_MAGIC &&
-                               req.version == FC_CTRL_TCP_VERSION) ? 0 : -1;
                 resp.session_id = req.session_id;
+                resp.generation = req.generation;
+                resp.region_id = req.region_id;
                 resp.epoch_id = req.epoch_id;
+                if (req.magic != FC_CTRL_TCP_MAGIC || req.version != FC_CTRL_TCP_VERSION ||
+                    (req.op != FC_CTRL_TCP_OP_COMMIT && req.op != FC_CTRL_TCP_OP_QUERY)) {
+                    resp.status = -1;
+                } else {
+                    memset(&out, 0, sizeof(out));
+                    if (req.op == FC_CTRL_TCP_OP_COMMIT) {
+                        resp.status = fc_runtime_ctrl_commit(req.region_id, req.generation,
+                                                             req.end_chunk, &out);
+                    } else {
+                        resp.status = fc_runtime_ctrl_query(req.region_id, req.generation, &out);
+                    }
+                    resp.contiguous_chunks = out.contiguous_chunks;
+                    resp.highest_seen_chunk = out.highest_seen_chunk;
+                    resp.total_chunks = out.total_chunks;
+                    resp.received_chunks = out.received_chunks;
+                }
                 if (send(ctrl_cli_fd, &resp, sizeof(resp), 0) != (ssize_t)sizeof(resp)) {
                     close(ctrl_cli_fd);
                     ctrl_cli_fd = -1;

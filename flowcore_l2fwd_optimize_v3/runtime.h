@@ -81,4 +81,17 @@ bool fc_runtime_is_packet(const uint8_t *payload, uint16_t payload_len);
 /* return 1: reply this packet; return 0: no immediate reply */
 int fc_runtime_handle(uint8_t *payload, uint16_t payload_len);
 
+struct fc_runtime_ctrl_result {
+    uint32_t contiguous_chunks;
+    uint16_t highest_seen_chunk;
+    uint16_t total_chunks;
+    uint16_t received_chunks;
+    uint32_t region_size;
+};
+
+int fc_runtime_ctrl_commit(uint32_t region_id, uint16_t generation, uint16_t end_chunk,
+                           struct fc_runtime_ctrl_result *out);
+int fc_runtime_ctrl_query(uint32_t region_id, uint16_t generation,
+                          struct fc_runtime_ctrl_result *out);
+
 #endif

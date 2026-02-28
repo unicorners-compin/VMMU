@@ -1092,3 +1092,53 @@ out_reply:
 
     return send_ack ? 1 : 0;
 }
+
+int fc_runtime_ctrl_commit(uint32_t region_id, uint16_t generation, uint16_t end_chunk,
+                           struct fc_runtime_ctrl_result *out)
+{
+    fc_runtime_region_t *r;
+    uint16_t contiguous;
+    if (!out)
+        return FC_RUNTIME_EINVAL;
+    memset(out, 0, sizeof(*out));
+    r = region_find(region_id, generation);
+    if (!r)
+        return FC_RUNTIME_ENOTFOUND;
+
+    contiguous = (r->epoch_last_seen && r->expected_chunks != 0 &&
+                  r->received_chunks >= r->expected_chunks) ? r->expected_chunks : 0;
+    if (end_chunk >= r->total_chunks || (contiguous != 0 && end_chunk + 1u > contiguous))
+        return FC_RUNTIME_ERANGE;
+    out->contiguous_chunks = contiguous;
+    out->highest_seen_chunk = r->highest_seen_chunk;
+    out->total_chunks = r->total_chunks;
+    out->received_chunks = r->received_chunks;
+    out->region_size = (uint32_t)r->size;
+    if (r->total_chunks != 0 && contiguous >= r->total_chunks && !r->doorbelled) {
+        send_doorbell(r);
+        r->doorbelled = 1;
+    }
+    return FC_RUNTIME_OK;
+}
+
+int fc_runtime_ctrl_query(uint32_t region_id, uint16_t generation,
+                          struct fc_runtime_ctrl_result *out)
+{
+    fc_runtime_region_t *r;
+    uint16_t contiguous;
+    if (!out)
+        return FC_RUNTIME_EINVAL;
+    memset(out, 0, sizeof(*out));
+    r = region_find(region_id, generation);
+    if (!r)
+        return FC_RUNTIME_ENOTFOUND;
+
+    contiguous = (r->epoch_last_seen && r->expected_chunks != 0 &&
+                  r->received_chunks >= r->expected_chunks) ? r->expected_chunks : 0;
+    out->contiguous_chunks = contiguous;
+    out->highest_seen_chunk = r->highest_seen_chunk;
+    out->total_chunks = r->total_chunks;
+    out->received_chunks = r->received_chunks;
+    out->region_size = (uint32_t)r->size;
+    return FC_RUNTIME_OK;
+}

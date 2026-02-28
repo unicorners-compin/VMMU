@@ -16,6 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <rte_memcpy.h>
+
 #include "runtime.h"
 #include "runtime_ctrl_tcp.h"
 #include "runtime_client.h"
@@ -46,6 +48,7 @@ static int g_udp_debug = 0;
 struct ctrl_tcp_client {
     int fd;
     uint32_t timeout_ms;
+    uint32_t next_req_id;
 };
 
 static int ctrl_tcp_connect(struct ctrl_tcp_client *c, const char *peer_ip, int port, uint32_t timeout_ms)
@@ -70,6 +73,7 @@ static int ctrl_tcp_connect(struct ctrl_tcp_client *c, const char *peer_ip, int 
     }
     c->fd = fd;
     c->timeout_ms = timeout_ms;
+    c->next_req_id = 0x80000000u;
     return 0;
 }
 
@@ -82,21 +86,30 @@ static void ctrl_tcp_close(struct ctrl_tcp_client *c)
 }
 
 static int ctrl_tcp_roundtrip(struct ctrl_tcp_client *c, uint16_t op,
-                              uint32_t session_id, uint32_t epoch_id, uint32_t expected_chunks)
+                              const struct fc_runtime_remote_mem *mem,
+                              uint16_t end_chunk,
+                              uint32_t epoch_id)
 {
     struct fc_ctrl_tcp_req req;
     struct fc_ctrl_tcp_resp resp;
     struct pollfd pfd;
-    if (!c || c->fd < 0)
+    if (!c || c->fd < 0 || !mem)
         return FC_RUNTIME_EINVAL;
 
     memset(&req, 0, sizeof(req));
     req.magic = FC_CTRL_TCP_MAGIC;
     req.version = FC_CTRL_TCP_VERSION;
     req.op = op;
-    req.session_id = session_id;
+    req.session_id = mem->session_id;
+    req.generation = mem->generation;
     req.epoch_id = epoch_id;
-    req.expected_chunks = expected_chunks;
+    req.req_id = c->next_req_id++;
+    req.region_id = mem->region_id;
+    req.region_size = mem->size;
+    req.vaddr = mem->vaddr;
+    req.end_chunk = end_chunk;
+    req.total_chunks = mem->total_chunks;
+    rte_memcpy(req.peer_ip, mem->peer_ip, sizeof(req.peer_ip));
     if (send(c->fd, &req, sizeof(req), 0) != (ssize_t)sizeof(req))
         return FC_RUNTIME_ERANGE;
 
@@ -109,8 +122,9 @@ static int ctrl_tcp_roundtrip(struct ctrl_tcp_client *c, uint16_t op,
         return FC_RUNTIME_ERANGE;
     if (resp.magic != FC_CTRL_TCP_MAGIC || resp.version != FC_CTRL_TCP_VERSION || resp.op != op)
         return FC_RUNTIME_EINVAL;
-    if (resp.status != 0)
-        return FC_RUNTIME_ERANGE;
+    if (resp.status != 0) {
+        return (int)resp.status;
+    }
     return FC_RUNTIME_OK;
 }
 
@@ -1066,7 +1080,9 @@ int main(int argc, char **argv)
                 if (err == FC_RUNTIME_OK && do_commit) {
                     if (ctrl_tcp) {
                         err = ctrl_tcp_roundtrip(&ctrlc, FC_CTRL_TCP_OP_COMMIT,
-                                                 client_sid, (uint32_t)i, (uint32_t)total_chunks);
+                                                 &m,
+                                                 (uint16_t)(total_chunks == 0 ? 0 : (total_chunks - 1)),
+                                                 (uint32_t)i);
                     } else {
                         retry_before = c.stat_retry;
                         err = fc_runtime_client_remote_commit(&c, &m, (uint16_t)(i & 0xffffu),
@@ -1084,7 +1100,9 @@ int main(int argc, char **argv)
                 if (err == FC_RUNTIME_OK && ((uint32_t)i % query_interval) == 0) {
                     if (ctrl_tcp) {
                         err = ctrl_tcp_roundtrip(&ctrlc, FC_CTRL_TCP_OP_QUERY,
-                                                 client_sid, (uint32_t)i, (uint32_t)total_chunks);
+                                                 &m,
+                                                 0,
+                                                 (uint32_t)i);
                     } else {
                         retry_before = c.stat_retry;
                         err = fc_runtime_client_remote_query(&c, &m, &qr);

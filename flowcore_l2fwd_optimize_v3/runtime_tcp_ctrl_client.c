@@ -72,8 +72,14 @@ int main(int argc, char **argv)
         req.version = FC_CTRL_TCP_VERSION;
         req.op = (uint16_t)op;
         req.session_id = 1;
+        req.generation = 1;
         req.epoch_id = epoch;
-        req.expected_chunks = 256;
+        req.req_id = 0x80000000u + epoch;
+        req.region_id = 1;
+        req.region_size = 1024 * 1024;
+        req.vaddr = 0;
+        req.end_chunk = 255;
+        req.total_chunks = 256;
 
         if (send(fd, &req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
             err++;

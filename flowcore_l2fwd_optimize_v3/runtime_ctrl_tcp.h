@@ -15,20 +15,34 @@ struct fc_ctrl_tcp_req {
     uint32_t magic;
     uint16_t version;
     uint16_t op;
-    uint32_t session_id;
+    uint16_t session_id;
+    uint16_t generation;
     uint32_t epoch_id;
-    uint32_t expected_chunks;
+    uint32_t req_id;
+    uint32_t region_id;
+    uint32_t region_size;
+    uint64_t vaddr;
+    uint16_t end_chunk;
+    uint16_t total_chunks;
+    uint8_t peer_ip[16];
     uint32_t reserved;
-};
+} __attribute__((packed));
 
 struct fc_ctrl_tcp_resp {
     uint32_t magic;
     uint16_t version;
     uint16_t op;
     int32_t status;
-    uint32_t session_id;
+    uint16_t session_id;
+    uint16_t generation;
+    uint32_t region_id;
     uint32_t epoch_id;
+    uint32_t contiguous_chunks;
+    uint16_t highest_seen_chunk;
+    uint16_t total_chunks;
+    uint16_t received_chunks;
+    uint16_t reserved16;
     uint32_t reserved;
-};
+} __attribute__((packed));
 
 #endif
