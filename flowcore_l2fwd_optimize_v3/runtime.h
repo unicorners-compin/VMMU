@@ -11,17 +11,24 @@
 #define FC_RUNTIME_PAYLOAD_LEN 1088u
 #define FC_RUNTIME_HDR_LEN 64u
 #define FC_RUNTIME_DATA_MAX (FC_RUNTIME_PAYLOAD_LEN - FC_RUNTIME_HDR_LEN)
+#define FC_RUNTIME_ACK_EXT_TYPE_SACK 1u
+#define FC_RUNTIME_MAX_SACK_BLOCKS 32u
+#define FC_RUNTIME_CTRL_MAX_MISSING_BLOCKS 16u
 
 enum fc_runtime_opcode {
     FC_RUNTIME_OP_REMOTE_MALLOC = 1,
     FC_RUNTIME_OP_WRITE = 2,
     FC_RUNTIME_OP_READ = 3,
     FC_RUNTIME_OP_FREE = 4,
+    FC_RUNTIME_OP_WRITE_UNRELIABLE = 5,
+    FC_RUNTIME_OP_COMMIT = 6,
+    FC_RUNTIME_OP_QUERY = 7,
 };
 
 enum fc_runtime_flag {
     FC_RUNTIME_F_ACK = 1u << 0,
     FC_RUNTIME_F_COMPLETE = 1u << 1,
+    FC_RUNTIME_F_EPOCH_LAST = 1u << 2,
 };
 
 enum fc_runtime_status {
@@ -32,6 +39,7 @@ enum fc_runtime_status {
     FC_RUNTIME_ERANGE = 4,
     FC_RUNTIME_ENOSPACE = 5,
     FC_RUNTIME_EUNSUPPORTED = 6,
+    FC_RUNTIME_EREPLAY = 7,
 };
 
 struct fc_runtime_hdr {
@@ -51,14 +59,42 @@ struct fc_runtime_hdr {
     uint16_t total_chunks;
     uint16_t data_len;
     uint16_t ack_window;
-    uint16_t reserved;
+    uint16_t session_id;
 } __attribute__((packed));
 
 int fc_runtime_init(size_t heap_bytes, uint64_t base_offset);
 void fc_runtime_fini(void);
 
+struct fc_runtime_sack_block {
+    uint16_t start_chunk;
+    uint16_t end_chunk;
+} __attribute__((packed));
+
+struct fc_runtime_ack_ext {
+    uint16_t type;
+    uint16_t nr_blocks;
+    uint16_t cumulative_ack;
+    uint16_t highest_seen;
+    struct fc_runtime_sack_block blocks[FC_RUNTIME_MAX_SACK_BLOCKS];
+} __attribute__((packed));
+
 bool fc_runtime_is_packet(const uint8_t *payload, uint16_t payload_len);
 /* return 1: reply this packet; return 0: no immediate reply */
 int fc_runtime_handle(uint8_t *payload, uint16_t payload_len);
+
+struct fc_runtime_ctrl_result {
+    uint32_t contiguous_chunks;
+    uint16_t highest_seen_chunk;
+    uint16_t total_chunks;
+    uint16_t received_chunks;
+    uint32_t region_size;
+    uint16_t missing_nr;
+    struct fc_runtime_sack_block missing[FC_RUNTIME_CTRL_MAX_MISSING_BLOCKS];
+};
+
+int fc_runtime_ctrl_commit(uint32_t region_id, uint16_t generation, uint16_t end_chunk,
+                           struct fc_runtime_ctrl_result *out);
+int fc_runtime_ctrl_query(uint32_t region_id, uint16_t generation,
+                          struct fc_runtime_ctrl_result *out);
 
 #endif
