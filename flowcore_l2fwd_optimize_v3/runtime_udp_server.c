@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,6 +15,7 @@
 #include <rte_eal.h>
 
 #include "runtime.h"
+#include "runtime_ctrl_tcp.h"
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -35,7 +37,11 @@ int main(int argc, char **argv)
     const char *bind_ip = "0.0.0.0";
     int port = 39090;
     int fd;
+    int ctrl_fd = -1;
+    int ctrl_cli_fd = -1;
+    int ctrl_port = 39091;
     struct sockaddr_in addr;
+    struct sockaddr_in ctrl_addr;
     char *lcore_env;
     char lcore_arg[16];
     char *eal_argv[] = {"rt-udp-server", "--no-huge", "--no-pci", "--no-shconf", "-l", lcore_arg, "-n", "1"};
@@ -48,6 +54,8 @@ int main(int argc, char **argv)
         bind_ip = argv[1];
     if (argc > 2)
         port = atoi(argv[2]);
+    if (argc > 3)
+        ctrl_port = atoi(argv[3]);
 
     lcore_env = getenv("BENCH_LCORE");
     if (lcore_env && lcore_env[0] != '\0')
@@ -93,37 +101,113 @@ int main(int argc, char **argv)
         return 5;
     }
 
+    ctrl_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (ctrl_fd >= 0) {
+        int yes = 1;
+        setsockopt(ctrl_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        memset(&ctrl_addr, 0, sizeof(ctrl_addr));
+        ctrl_addr.sin_family = AF_INET;
+        ctrl_addr.sin_port = htons((uint16_t)ctrl_port);
+        ctrl_addr.sin_addr = addr.sin_addr;
+        if (bind(ctrl_fd, (struct sockaddr *)&ctrl_addr, sizeof(ctrl_addr)) < 0 ||
+            listen(ctrl_fd, 8) < 0) {
+            close(ctrl_fd);
+            ctrl_fd = -1;
+        }
+    }
+
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
     t0 = now_sec();
     last = t0;
-    printf("runtime_udp_server listen %s:%d lcore=%s\n", bind_ip, port, lcore_arg);
+    printf("runtime_udp_server listen %s:%d ctrl_tcp=%d lcore=%s\n",
+           bind_ip, port, ctrl_port, lcore_arg);
 
     while (!g_stop) {
-        struct sockaddr_in peer;
-        socklen_t plen = sizeof(peer);
-        ssize_t n = recvfrom(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&peer, &plen);
-        int should_reply;
+        struct pollfd pfd[3];
+        nfds_t nfds = 0;
         double t;
-        if (n < 0) {
+        int pr;
+
+        pfd[nfds].fd = fd;
+        pfd[nfds].events = POLLIN;
+        nfds++;
+        if (ctrl_fd >= 0) {
+            pfd[nfds].fd = ctrl_fd;
+            pfd[nfds].events = POLLIN;
+            nfds++;
+        }
+        if (ctrl_cli_fd >= 0) {
+            pfd[nfds].fd = ctrl_cli_fd;
+            pfd[nfds].events = POLLIN;
+            nfds++;
+        }
+
+        pr = poll(pfd, nfds, 1000);
+        if (pr < 0) {
             if (errno == EINTR)
                 continue;
-            perror("recvfrom");
+            perror("poll");
             break;
         }
-        if (n != FC_RUNTIME_PAYLOAD_LEN)
-            continue;
-        if (!fc_runtime_is_packet(pkt, (uint16_t)n))
+        if (pr == 0)
             continue;
 
-        rx_pkts++;
-        rx_bytes += (uint64_t)n;
-        should_reply = fc_runtime_handle(pkt, (uint16_t)n);
-        if (should_reply) {
-            ssize_t s = sendto(fd, pkt, (size_t)n, 0, (struct sockaddr *)&peer, plen);
-            if (s == n) {
-                tx_pkts++;
-                tx_bytes += (uint64_t)s;
+        for (nfds_t i = 0; i < nfds; i++) {
+            if ((pfd[i].revents & POLLIN) == 0)
+                continue;
+            if (pfd[i].fd == fd) {
+                struct sockaddr_in peer;
+                socklen_t plen = sizeof(peer);
+                ssize_t n = recvfrom(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&peer, &plen);
+                int should_reply;
+                if (n < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    perror("recvfrom");
+                    g_stop = 1;
+                    break;
+                }
+                if (n != FC_RUNTIME_PAYLOAD_LEN || !fc_runtime_is_packet(pkt, (uint16_t)n))
+                    continue;
+                rx_pkts++;
+                rx_bytes += (uint64_t)n;
+                should_reply = fc_runtime_handle(pkt, (uint16_t)n);
+                if (should_reply) {
+                    ssize_t s = sendto(fd, pkt, (size_t)n, 0, (struct sockaddr *)&peer, plen);
+                    if (s == n) {
+                        tx_pkts++;
+                        tx_bytes += (uint64_t)s;
+                    }
+                }
+            } else if (ctrl_fd >= 0 && pfd[i].fd == ctrl_fd) {
+                int cfd = accept(ctrl_fd, NULL, NULL);
+                if (cfd >= 0) {
+                    if (ctrl_cli_fd >= 0)
+                        close(ctrl_cli_fd);
+                    ctrl_cli_fd = cfd;
+                }
+            } else if (ctrl_cli_fd >= 0 && pfd[i].fd == ctrl_cli_fd) {
+                struct fc_ctrl_tcp_req req;
+                struct fc_ctrl_tcp_resp resp;
+                ssize_t n = recv(ctrl_cli_fd, &req, sizeof(req), MSG_WAITALL);
+                if (n != (ssize_t)sizeof(req)) {
+                    close(ctrl_cli_fd);
+                    ctrl_cli_fd = -1;
+                    continue;
+                }
+                memset(&resp, 0, sizeof(resp));
+                resp.magic = FC_CTRL_TCP_MAGIC;
+                resp.version = FC_CTRL_TCP_VERSION;
+                resp.op = req.op;
+                resp.status = (req.magic == FC_CTRL_TCP_MAGIC &&
+                               req.version == FC_CTRL_TCP_VERSION) ? 0 : -1;
+                resp.session_id = req.session_id;
+                resp.epoch_id = req.epoch_id;
+                if (send(ctrl_cli_fd, &resp, sizeof(resp), 0) != (ssize_t)sizeof(resp)) {
+                    close(ctrl_cli_fd);
+                    ctrl_cli_fd = -1;
+                }
             }
         }
 
@@ -139,6 +223,10 @@ int main(int argc, char **argv)
     }
 
     close(fd);
+    if (ctrl_cli_fd >= 0)
+        close(ctrl_cli_fd);
+    if (ctrl_fd >= 0)
+        close(ctrl_fd);
     fc_runtime_fini();
     return 0;
 }
