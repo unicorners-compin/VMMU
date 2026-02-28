@@ -21,3 +21,10 @@
 ## 下一步
 - 将复查失败场景纳入测试矩阵（丢包注入）
 - 增加 repair 次数上限与统计归档
+
+## 本轮验证（软件丢包注入）
+- 收端增加 `FC_DROP_WRITE_PCT`（仅对 `WRITE_UNRELIABLE` 生效）
+- 场景：`FC_DROP_WRITE_PCT=2`，5 秒压测
+  - 无 repair：`RC=0`，吞吐约 `1.733 Gbps`
+  - 开 repair：`RC=0`，吞吐约 `1.906 Gbps`，`repair chunks=594`
+- 结论：最小闭环在可控丢包下可触发并工作，且可见修复行为统计。

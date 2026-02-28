@@ -18,6 +18,7 @@
 #include "runtime_ctrl_tcp.h"
 
 static volatile sig_atomic_t g_stop = 0;
+static int g_drop_write_pct = 0;
 
 static void on_sigint(int signo)
 {
@@ -43,6 +44,7 @@ int main(int argc, char **argv)
     struct sockaddr_in addr;
     struct sockaddr_in ctrl_addr;
     char *lcore_env;
+    char *drop_env;
     char lcore_arg[16];
     char *eal_argv[] = {"rt-udp-server", "--no-huge", "--no-pci", "--no-shconf", "-l", lcore_arg, "-n", "1"};
     uint8_t pkt[FC_RUNTIME_PAYLOAD_LEN];
@@ -116,12 +118,20 @@ int main(int argc, char **argv)
         }
     }
 
+    drop_env = getenv("FC_DROP_WRITE_PCT");
+    if (drop_env) {
+        int v = atoi(drop_env);
+        if (v > 0 && v <= 100)
+            g_drop_write_pct = v;
+    }
+
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
+    srand((unsigned)time(NULL));
     t0 = now_sec();
     last = t0;
-    printf("runtime_udp_server listen %s:%d ctrl_tcp=%d lcore=%s\n",
-           bind_ip, port, ctrl_port, lcore_arg);
+    printf("runtime_udp_server listen %s:%d ctrl_tcp=%d lcore=%s drop_write_pct=%d\n",
+           bind_ip, port, ctrl_port, lcore_arg, g_drop_write_pct);
 
     while (!g_stop) {
         struct pollfd pfd[3];
@@ -170,6 +180,13 @@ int main(int argc, char **argv)
                 }
                 if (n != FC_RUNTIME_PAYLOAD_LEN || !fc_runtime_is_packet(pkt, (uint16_t)n))
                     continue;
+                if (g_drop_write_pct > 0) {
+                    const struct fc_runtime_hdr *h = (const struct fc_runtime_hdr *)pkt;
+                    if (h->opcode == FC_RUNTIME_OP_WRITE_UNRELIABLE) {
+                        if ((rand() % 100) < g_drop_write_pct)
+                            continue;
+                    }
+                }
                 rx_pkts++;
                 rx_bytes += (uint64_t)n;
                 should_reply = fc_runtime_handle(pkt, (uint16_t)n);
