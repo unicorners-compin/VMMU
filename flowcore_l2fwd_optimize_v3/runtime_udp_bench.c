@@ -625,6 +625,7 @@ int main(int argc, char **argv)
     int strict_verify = 0;
     int ctrl_tcp = 0;
     int ctrl_repair = 0;
+    uint32_t ctrl_repair_max_rounds = 1;
     int ctrl_tcp_port = 39091;
     uint32_t commit_interval = 1;
     uint32_t query_interval = 16;
@@ -654,6 +655,8 @@ int main(int argc, char **argv)
     uint64_t retry_commit = 0;
     uint64_t retry_query = 0;
     uint64_t repair_chunks = 0;
+    uint64_t repair_rounds = 0;
+    uint64_t repair_fail_rounds = 0;
     uint64_t bytes_since_commit = 0;
     struct ctrl_tcp_client ctrlc;
     memset(&ctrlc, 0, sizeof(ctrlc));
@@ -680,6 +683,11 @@ int main(int argc, char **argv)
         ctrl_tcp = 1;
     if (getenv("FC_CTRL_REPAIR"))
         ctrl_repair = 1;
+    if (getenv("FC_CTRL_REPAIR_MAX_ROUNDS")) {
+        long v = strtol(getenv("FC_CTRL_REPAIR_MAX_ROUNDS"), NULL, 10);
+        if (v >= 1 && v <= 64)
+            ctrl_repair_max_rounds = (uint32_t)v;
+    }
     if (getenv("FC_CTRL_TCP_PORT")) {
         long v = strtol(getenv("FC_CTRL_TCP_PORT"), NULL, 10);
         if (v > 0 && v < 65536)
@@ -1141,16 +1149,24 @@ int main(int argc, char **argv)
                                                  (uint32_t)i,
                                                  &ctrl_resp);
                         if (err == FC_RUNTIME_OK && ctrl_repair && do_commit && ctrl_resp.missing_nr > 0) {
-                            err = resend_missing_ctrl_ranges(&c, &m, src, payload_bytes, &ctrl_resp, &repair_chunks);
-                            if (err == FC_RUNTIME_OK) {
+                            uint32_t rr;
+                            for (rr = 0; rr < ctrl_repair_max_rounds && err == FC_RUNTIME_OK; rr++) {
+                                repair_rounds++;
+                                err = resend_missing_ctrl_ranges(&c, &m, src, payload_bytes, &ctrl_resp, &repair_chunks);
+                                if (err != FC_RUNTIME_OK)
+                                    break;
                                 err = ctrl_tcp_roundtrip(&ctrlc, FC_CTRL_TCP_OP_QUERY,
                                                          &m,
                                                          0,
                                                          (uint32_t)i,
                                                          &ctrl_resp);
+                                if (err == FC_RUNTIME_OK && ctrl_resp.missing_nr == 0)
+                                    break;
                             }
-                            if (err == FC_RUNTIME_OK && ctrl_resp.missing_nr > 0)
+                            if (err == FC_RUNTIME_OK && ctrl_resp.missing_nr > 0) {
+                                repair_fail_rounds++;
                                 err = FC_RUNTIME_ERANGE;
+                            }
                         }
                     } else {
                         retry_before = c.stat_retry;
@@ -1228,6 +1244,8 @@ after_rounds:
         printf("commit trigger: %s\n", epoch_bytes > 0 ? "epoch_bytes" : "round_interval");
     if (ctrl_tcp && ctrl_repair)
         printf("control repair: enabled (query->ranges->retransmit)\n");
+    if (ctrl_tcp && ctrl_repair)
+        printf("control repair max rounds: %u\n", ctrl_repair_max_rounds);
     printf("wire observed: tx_pkts=%" PRIu64 " rx_pkts=%" PRIu64 " tx=%.3f Gbps rx=%.3f Gbps\n",
            xctx.tx_pkts, xctx.rx_pkts,
            (double)xctx.tx_bytes * 8.0 / dur / 1e9,
@@ -1246,6 +1264,9 @@ after_rounds:
                retry_write, retry_commit, retry_query);
     if (ctrl_tcp && ctrl_repair)
         printf("repair chunks: %" PRIu64 "\n", repair_chunks);
+    if (ctrl_tcp && ctrl_repair)
+        printf("repair rounds: %" PRIu64 " fail_rounds: %" PRIu64 "\n",
+               repair_rounds, repair_fail_rounds);
 
     free(src);
     ctrl_tcp_close(&ctrlc);

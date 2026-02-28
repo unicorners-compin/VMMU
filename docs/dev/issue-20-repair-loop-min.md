@@ -7,11 +7,12 @@
 
 ## 本次实现
 - 新增环境变量：`FC_CTRL_REPAIR=1`
+- 新增环境变量：`FC_CTRL_REPAIR_MAX_ROUNDS`（默认 1）
 - 仅在 `FC_CTRL_TCP=1 && FC_COMMIT_QUERY=1` 时生效
 - 若 query 返回 `missing_nr > 0`：
   - 按 ranges 逐 chunk 调用 `remote_write_chunk_unreliable`
-  - 立即再发一次 query 复查
-  - 复查仍有缺块则返回 `ERANGE`
+  - 再发 query 复查，最多循环 `FC_CTRL_REPAIR_MAX_ROUNDS`
+  - 超过最大轮数仍有缺块则返回 `ERANGE`
 
 ## 设计取舍
 - 不引入并行 repair 队列
@@ -28,3 +29,8 @@
   - 无 repair：`RC=0`，吞吐约 `1.733 Gbps`
   - 开 repair：`RC=0`，吞吐约 `1.906 Gbps`，`repair chunks=594`
 - 结论：最小闭环在可控丢包下可触发并工作，且可见修复行为统计。
+
+## 增强验证（最大轮数）
+- 场景：`FC_DROP_WRITE_PCT=5`，`FC_CTRL_REPAIR_MAX_ROUNDS=3`
+- 结果：`RC=0`，`repair chunks=49`，`repair rounds=3`，`fail_rounds=0`
+- 结论：已具备“有限轮次修复 + 超限失败”的控制面收敛机制。
