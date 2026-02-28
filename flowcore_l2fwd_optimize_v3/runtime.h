@@ -13,6 +13,7 @@
 #define FC_RUNTIME_DATA_MAX (FC_RUNTIME_PAYLOAD_LEN - FC_RUNTIME_HDR_LEN)
 #define FC_RUNTIME_ACK_EXT_TYPE_SACK 1u
 #define FC_RUNTIME_MAX_SACK_BLOCKS 32u
+#define FC_RUNTIME_CTRL_MAX_MISSING_BLOCKS 16u
 
 enum fc_runtime_opcode {
     FC_RUNTIME_OP_REMOTE_MALLOC = 1,
@@ -87,6 +88,8 @@ struct fc_runtime_ctrl_result {
     uint16_t total_chunks;
     uint16_t received_chunks;
     uint32_t region_size;
+    uint16_t missing_nr;
+    struct fc_runtime_sack_block missing[FC_RUNTIME_CTRL_MAX_MISSING_BLOCKS];
 };
 
 int fc_runtime_ctrl_commit(uint32_t region_id, uint16_t generation, uint16_t end_chunk,

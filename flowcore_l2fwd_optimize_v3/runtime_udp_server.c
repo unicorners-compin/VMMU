@@ -220,6 +220,11 @@ int main(int argc, char **argv)
                     resp.highest_seen_chunk = out.highest_seen_chunk;
                     resp.total_chunks = out.total_chunks;
                     resp.received_chunks = out.received_chunks;
+                    resp.missing_nr = out.missing_nr;
+                    for (uint16_t mi = 0; mi < out.missing_nr && mi < 16; mi++) {
+                        resp.missing[mi].start_chunk = out.missing[mi].start_chunk;
+                        resp.missing[mi].end_chunk = out.missing[mi].end_chunk;
+                    }
                 }
                 if (send(ctrl_cli_fd, &resp, sizeof(resp), 0) != (ssize_t)sizeof(resp)) {
                     close(ctrl_cli_fd);

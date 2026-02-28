@@ -88,7 +88,8 @@ static void ctrl_tcp_close(struct ctrl_tcp_client *c)
 static int ctrl_tcp_roundtrip(struct ctrl_tcp_client *c, uint16_t op,
                               const struct fc_runtime_remote_mem *mem,
                               uint16_t end_chunk,
-                              uint32_t epoch_id)
+                              uint32_t epoch_id,
+                              struct fc_ctrl_tcp_resp *resp_out)
 {
     struct fc_ctrl_tcp_req req;
     struct fc_ctrl_tcp_resp resp;
@@ -122,6 +123,8 @@ static int ctrl_tcp_roundtrip(struct ctrl_tcp_client *c, uint16_t op,
         return FC_RUNTIME_ERANGE;
     if (resp.magic != FC_CTRL_TCP_MAGIC || resp.version != FC_CTRL_TCP_VERSION || resp.op != op)
         return FC_RUNTIME_EINVAL;
+    if (resp_out)
+        *resp_out = resp;
     if (resp.status != 0) {
         return (int)resp.status;
     }
@@ -1079,10 +1082,12 @@ int main(int argc, char **argv)
                                               : (((uint32_t)i % commit_interval) == 0);
                 if (err == FC_RUNTIME_OK && do_commit) {
                     if (ctrl_tcp) {
+                        struct fc_ctrl_tcp_resp ctrl_resp;
                         err = ctrl_tcp_roundtrip(&ctrlc, FC_CTRL_TCP_OP_COMMIT,
                                                  &m,
                                                  (uint16_t)(total_chunks == 0 ? 0 : (total_chunks - 1)),
-                                                 (uint32_t)i);
+                                                 (uint32_t)i,
+                                                 &ctrl_resp);
                     } else {
                         retry_before = c.stat_retry;
                         err = fc_runtime_client_remote_commit(&c, &m, (uint16_t)(i & 0xffffu),
@@ -1099,10 +1104,12 @@ int main(int argc, char **argv)
                 }
                 if (err == FC_RUNTIME_OK && ((uint32_t)i % query_interval) == 0) {
                     if (ctrl_tcp) {
+                        struct fc_ctrl_tcp_resp ctrl_resp;
                         err = ctrl_tcp_roundtrip(&ctrlc, FC_CTRL_TCP_OP_QUERY,
                                                  &m,
                                                  0,
-                                                 (uint32_t)i);
+                                                 (uint32_t)i,
+                                                 &ctrl_resp);
                     } else {
                         retry_before = c.stat_retry;
                         err = fc_runtime_client_remote_query(&c, &m, &qr);

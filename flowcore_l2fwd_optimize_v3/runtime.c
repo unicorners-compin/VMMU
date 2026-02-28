@@ -426,6 +426,36 @@ static uint16_t region_fill_sack_blocks(const fc_runtime_region_t *r,
     return n;
 }
 
+static uint16_t region_fill_missing_blocks_host(const fc_runtime_region_t *r,
+                                                struct fc_runtime_sack_block *blocks,
+                                                uint16_t max_blocks)
+{
+    uint16_t i;
+    uint16_t n = 0;
+
+    if (!r || !r->bitmap || !blocks || max_blocks == 0)
+        return 0;
+
+    i = 0;
+    while (i < r->total_chunks && n < max_blocks) {
+        uint16_t s;
+        uint16_t e;
+        while (i < r->total_chunks && bitmap_test(r->bitmap, i))
+            i++;
+        if (i >= r->total_chunks)
+            break;
+        s = i;
+        while (i + 1 < r->total_chunks && !bitmap_test(r->bitmap, (uint16_t)(i + 1)))
+            i++;
+        e = i;
+        blocks[n].start_chunk = s;
+        blocks[n].end_chunk = e;
+        n++;
+        i++;
+    }
+    return n;
+}
+
 static uint16_t build_write_ack_ext(const fc_runtime_region_t *r, uint8_t *data)
 {
     struct fc_runtime_ack_ext ext;
@@ -1114,6 +1144,7 @@ int fc_runtime_ctrl_commit(uint32_t region_id, uint16_t generation, uint16_t end
     out->total_chunks = r->total_chunks;
     out->received_chunks = r->received_chunks;
     out->region_size = (uint32_t)r->size;
+    out->missing_nr = region_fill_missing_blocks_host(r, out->missing, FC_RUNTIME_CTRL_MAX_MISSING_BLOCKS);
     if (r->total_chunks != 0 && contiguous >= r->total_chunks && !r->doorbelled) {
         send_doorbell(r);
         r->doorbelled = 1;
@@ -1140,5 +1171,6 @@ int fc_runtime_ctrl_query(uint32_t region_id, uint16_t generation,
     out->total_chunks = r->total_chunks;
     out->received_chunks = r->received_chunks;
     out->region_size = (uint32_t)r->size;
+    out->missing_nr = region_fill_missing_blocks_host(r, out->missing, FC_RUNTIME_CTRL_MAX_MISSING_BLOCKS);
     return FC_RUNTIME_OK;
 }

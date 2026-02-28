@@ -11,6 +11,11 @@ enum fc_ctrl_tcp_op {
     FC_CTRL_TCP_OP_QUERY = 2
 };
 
+struct fc_ctrl_tcp_block {
+    uint16_t start_chunk;
+    uint16_t end_chunk;
+} __attribute__((packed));
+
 struct fc_ctrl_tcp_req {
     uint32_t magic;
     uint16_t version;
@@ -41,7 +46,9 @@ struct fc_ctrl_tcp_resp {
     uint16_t highest_seen_chunk;
     uint16_t total_chunks;
     uint16_t received_chunks;
+    uint16_t missing_nr;
     uint16_t reserved16;
+    struct fc_ctrl_tcp_block missing[16];
     uint32_t reserved;
 } __attribute__((packed));
 
