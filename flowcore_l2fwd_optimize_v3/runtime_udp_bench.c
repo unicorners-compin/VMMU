@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "runtime.h"
+#include "runtime_ctrl_tcp.h"
 #include "runtime_client.h"
 
 #define FC_UDP_PENDING_MAX 1024
@@ -41,6 +42,77 @@ struct udp_exchange_ctx {
 };
 
 static int g_udp_debug = 0;
+
+struct ctrl_tcp_client {
+    int fd;
+    uint32_t timeout_ms;
+};
+
+static int ctrl_tcp_connect(struct ctrl_tcp_client *c, const char *peer_ip, int port, uint32_t timeout_ms)
+{
+    struct sockaddr_in sa;
+    int fd;
+    if (!c)
+        return -1;
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, peer_ip, &sa.sin_addr) != 1) {
+        close(fd);
+        return -1;
+    }
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return -1;
+    }
+    c->fd = fd;
+    c->timeout_ms = timeout_ms;
+    return 0;
+}
+
+static void ctrl_tcp_close(struct ctrl_tcp_client *c)
+{
+    if (c && c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+}
+
+static int ctrl_tcp_roundtrip(struct ctrl_tcp_client *c, uint16_t op,
+                              uint32_t session_id, uint32_t epoch_id, uint32_t expected_chunks)
+{
+    struct fc_ctrl_tcp_req req;
+    struct fc_ctrl_tcp_resp resp;
+    struct pollfd pfd;
+    if (!c || c->fd < 0)
+        return FC_RUNTIME_EINVAL;
+
+    memset(&req, 0, sizeof(req));
+    req.magic = FC_CTRL_TCP_MAGIC;
+    req.version = FC_CTRL_TCP_VERSION;
+    req.op = op;
+    req.session_id = session_id;
+    req.epoch_id = epoch_id;
+    req.expected_chunks = expected_chunks;
+    if (send(c->fd, &req, sizeof(req), 0) != (ssize_t)sizeof(req))
+        return FC_RUNTIME_ERANGE;
+
+    memset(&pfd, 0, sizeof(pfd));
+    pfd.fd = c->fd;
+    pfd.events = POLLIN;
+    if (poll(&pfd, 1, (int)c->timeout_ms) <= 0)
+        return FC_RUNTIME_ERANGE;
+    if (recv(c->fd, &resp, sizeof(resp), MSG_WAITALL) != (ssize_t)sizeof(resp))
+        return FC_RUNTIME_ERANGE;
+    if (resp.magic != FC_CTRL_TCP_MAGIC || resp.version != FC_CTRL_TCP_VERSION || resp.op != op)
+        return FC_RUNTIME_EINVAL;
+    if (resp.status != 0)
+        return FC_RUNTIME_ERANGE;
+    return FC_RUNTIME_OK;
+}
 
 struct pull_dual_shared {
     struct fc_runtime_client *tx_client;
@@ -508,6 +580,8 @@ int main(int argc, char **argv)
     int single_alloc = 0;
     int commit_query = 0;
     int strict_verify = 0;
+    int ctrl_tcp = 0;
+    int ctrl_tcp_port = 39091;
     uint32_t commit_interval = 1;
     uint32_t query_interval = 16;
     uint64_t epoch_bytes = 0;
@@ -536,6 +610,9 @@ int main(int argc, char **argv)
     uint64_t retry_commit = 0;
     uint64_t retry_query = 0;
     uint64_t bytes_since_commit = 0;
+    struct ctrl_tcp_client ctrlc;
+    memset(&ctrlc, 0, sizeof(ctrlc));
+    ctrlc.fd = -1;
     if (getenv("FC_UDP_BENCH_DEBUG"))
         g_udp_debug = 1;
     if (getenv("FC_UNRELIABLE_WRITE"))
@@ -554,6 +631,13 @@ int main(int argc, char **argv)
         commit_query = 1;
     if (getenv("FC_STRICT_VERIFY"))
         strict_verify = 1;
+    if (getenv("FC_CTRL_TCP"))
+        ctrl_tcp = 1;
+    if (getenv("FC_CTRL_TCP_PORT")) {
+        long v = strtol(getenv("FC_CTRL_TCP_PORT"), NULL, 10);
+        if (v > 0 && v < 65536)
+            ctrl_tcp_port = (int)v;
+    }
     if (getenv("FC_COMMIT_INTERVAL")) {
         long v = strtol(getenv("FC_COMMIT_INTERVAL"), NULL, 10);
         if (v >= 1 && v <= 1000000)
@@ -600,6 +684,10 @@ int main(int argc, char **argv)
         printf("FAIL: FC_COMMIT_DUAL requires FC_SINGLE_ALLOC=1\n");
         return 1;
     }
+    if (ctrl_tcp && !commit_query) {
+        printf("FAIL: FC_CTRL_TCP requires FC_COMMIT_QUERY=1\n");
+        return 1;
+    }
 
     fd = create_udp_socket(peer_ip_str, port);
     if (fd < 0) {
@@ -644,6 +732,15 @@ int main(int argc, char **argv)
             sid = 1;
         client_sid = sid;
         fc_runtime_client_set_session(&c, sid);
+    }
+    if (ctrl_tcp) {
+        if (ctrl_tcp_connect(&ctrlc, peer_ip_str, ctrl_tcp_port, 1000) != 0) {
+            printf("FAIL: ctrl tcp connect %s:%d\n", peer_ip_str, ctrl_tcp_port);
+            if (fd2 >= 0)
+                close(fd2);
+            close(fd);
+            return 5;
+        }
     }
     if (pull_dual || commit_dual) {
         struct udp_exchange_ctx *x2 = calloc(1, sizeof(*x2));
@@ -967,11 +1064,16 @@ int main(int argc, char **argv)
                 do_commit = (epoch_bytes > 0) ? (bytes_since_commit >= epoch_bytes)
                                               : (((uint32_t)i % commit_interval) == 0);
                 if (err == FC_RUNTIME_OK && do_commit) {
-                    retry_before = c.stat_retry;
-                    err = fc_runtime_client_remote_commit(&c, &m, (uint16_t)(i & 0xffffu),
-                                                          (uint16_t)(total_chunks == 0 ? 0 : (total_chunks - 1)),
-                                                          &contiguous);
-                    retry_commit += (c.stat_retry - retry_before);
+                    if (ctrl_tcp) {
+                        err = ctrl_tcp_roundtrip(&ctrlc, FC_CTRL_TCP_OP_COMMIT,
+                                                 client_sid, (uint32_t)i, (uint32_t)total_chunks);
+                    } else {
+                        retry_before = c.stat_retry;
+                        err = fc_runtime_client_remote_commit(&c, &m, (uint16_t)(i & 0xffffu),
+                                                              (uint16_t)(total_chunks == 0 ? 0 : (total_chunks - 1)),
+                                                              &contiguous);
+                        retry_commit += (c.stat_retry - retry_before);
+                    }
                     if (err == FC_RUNTIME_OK && epoch_bytes > 0)
                         bytes_since_commit = 0;
                 }
@@ -980,9 +1082,14 @@ int main(int argc, char **argv)
                     err = FC_RUNTIME_OK;
                 }
                 if (err == FC_RUNTIME_OK && ((uint32_t)i % query_interval) == 0) {
-                    retry_before = c.stat_retry;
-                    err = fc_runtime_client_remote_query(&c, &m, &qr);
-                    retry_query += (c.stat_retry - retry_before);
+                    if (ctrl_tcp) {
+                        err = ctrl_tcp_roundtrip(&ctrlc, FC_CTRL_TCP_OP_QUERY,
+                                                 client_sid, (uint32_t)i, (uint32_t)total_chunks);
+                    } else {
+                        retry_before = c.stat_retry;
+                        err = fc_runtime_client_remote_query(&c, &m, &qr);
+                        retry_query += (c.stat_retry - retry_before);
+                    }
                     if (err == FC_RUNTIME_ERANGE || err == FC_RUNTIME_ENOTFOUND) {
                         commit_soft_fail++;
                         err = FC_RUNTIME_OK;
@@ -1044,8 +1151,11 @@ after_rounds:
     printf("mode: %s\n", pull_reliable ? (pull_dual ? "pull_reliable_dual(write+read split)"
                                                     : "pull_reliable(unrel_write+remote_read_bitmap)")
                                        : (commit_query ? (commit_dual ? "commit_query_dual(data/control split)"
-                                                                      : "commit_query(write+commit+query)")
+                                                                      : (ctrl_tcp ? "commit_query_hybrid(udp-data+tcp-ctrl)"
+                                                                                  : "commit_query(write+commit+query)"))
                                                        : (unreliable ? "unreliable_write(no-ack)" : "reliable_write")));
+    if (ctrl_tcp)
+        printf("control plane: tcp port=%d\n", ctrl_tcp_port);
     printf("alloc strategy: %s\n", single_alloc ? "single_malloc_final_free" : "malloc_free_per_round");
     if (commit_query)
         printf("commit trigger: %s\n", epoch_bytes > 0 ? "epoch_bytes" : "round_interval");
@@ -1067,6 +1177,7 @@ after_rounds:
                retry_write, retry_commit, retry_query);
 
     free(src);
+    ctrl_tcp_close(&ctrlc);
     if (fd2 >= 0)
         close(fd2);
     close(fd);
