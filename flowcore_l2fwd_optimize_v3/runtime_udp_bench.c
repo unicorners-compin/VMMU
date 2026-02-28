@@ -212,6 +212,32 @@ static int resend_missing_ranges(struct fc_runtime_client *c,
     return FC_RUNTIME_OK;
 }
 
+static int resend_missing_ctrl_ranges(struct fc_runtime_client *c,
+                                      const struct fc_runtime_remote_mem *mem,
+                                      const uint8_t *src,
+                                      uint32_t len,
+                                      const struct fc_ctrl_tcp_resp *resp,
+                                      uint64_t *repair_chunks)
+{
+    uint16_t bi;
+    if (!c || !mem || !src || !resp)
+        return FC_RUNTIME_EINVAL;
+    for (bi = 0; bi < resp->missing_nr && bi < 16u; bi++) {
+        uint16_t s = resp->missing[bi].start_chunk;
+        uint16_t e = resp->missing[bi].end_chunk;
+        if (e < s)
+            continue;
+        for (uint16_t cidx = s; cidx <= e; cidx++) {
+            int err = fc_runtime_client_remote_write_chunk_unreliable(c, mem, src, len, cidx);
+            if (err != FC_RUNTIME_OK)
+                return err;
+            if (repair_chunks)
+                (*repair_chunks)++;
+        }
+    }
+    return FC_RUNTIME_OK;
+}
+
 static void pin_thread_if_needed(const char *env_name)
 {
     const char *core_env = getenv(env_name);
@@ -598,6 +624,7 @@ int main(int argc, char **argv)
     int commit_query = 0;
     int strict_verify = 0;
     int ctrl_tcp = 0;
+    int ctrl_repair = 0;
     int ctrl_tcp_port = 39091;
     uint32_t commit_interval = 1;
     uint32_t query_interval = 16;
@@ -626,6 +653,7 @@ int main(int argc, char **argv)
     uint64_t retry_write = 0;
     uint64_t retry_commit = 0;
     uint64_t retry_query = 0;
+    uint64_t repair_chunks = 0;
     uint64_t bytes_since_commit = 0;
     struct ctrl_tcp_client ctrlc;
     memset(&ctrlc, 0, sizeof(ctrlc));
@@ -650,6 +678,8 @@ int main(int argc, char **argv)
         strict_verify = 1;
     if (getenv("FC_CTRL_TCP"))
         ctrl_tcp = 1;
+    if (getenv("FC_CTRL_REPAIR"))
+        ctrl_repair = 1;
     if (getenv("FC_CTRL_TCP_PORT")) {
         long v = strtol(getenv("FC_CTRL_TCP_PORT"), NULL, 10);
         if (v > 0 && v < 65536)
@@ -1110,6 +1140,18 @@ int main(int argc, char **argv)
                                                  0,
                                                  (uint32_t)i,
                                                  &ctrl_resp);
+                        if (err == FC_RUNTIME_OK && ctrl_repair && do_commit && ctrl_resp.missing_nr > 0) {
+                            err = resend_missing_ctrl_ranges(&c, &m, src, payload_bytes, &ctrl_resp, &repair_chunks);
+                            if (err == FC_RUNTIME_OK) {
+                                err = ctrl_tcp_roundtrip(&ctrlc, FC_CTRL_TCP_OP_QUERY,
+                                                         &m,
+                                                         0,
+                                                         (uint32_t)i,
+                                                         &ctrl_resp);
+                            }
+                            if (err == FC_RUNTIME_OK && ctrl_resp.missing_nr > 0)
+                                err = FC_RUNTIME_ERANGE;
+                        }
                     } else {
                         retry_before = c.stat_retry;
                         err = fc_runtime_client_remote_query(&c, &m, &qr);
@@ -1184,6 +1226,8 @@ after_rounds:
     printf("alloc strategy: %s\n", single_alloc ? "single_malloc_final_free" : "malloc_free_per_round");
     if (commit_query)
         printf("commit trigger: %s\n", epoch_bytes > 0 ? "epoch_bytes" : "round_interval");
+    if (ctrl_tcp && ctrl_repair)
+        printf("control repair: enabled (query->ranges->retransmit)\n");
     printf("wire observed: tx_pkts=%" PRIu64 " rx_pkts=%" PRIu64 " tx=%.3f Gbps rx=%.3f Gbps\n",
            xctx.tx_pkts, xctx.rx_pkts,
            (double)xctx.tx_bytes * 8.0 / dur / 1e9,
@@ -1200,6 +1244,8 @@ after_rounds:
     if (commit_query)
         printf("retry split: write=%" PRIu64 " commit=%" PRIu64 " query=%" PRIu64 "\n",
                retry_write, retry_commit, retry_query);
+    if (ctrl_tcp && ctrl_repair)
+        printf("repair chunks: %" PRIu64 "\n", repair_chunks);
 
     free(src);
     ctrl_tcp_close(&ctrlc);
