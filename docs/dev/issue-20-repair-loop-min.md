@@ -34,3 +34,7 @@
 - 场景：`FC_DROP_WRITE_PCT=5`，`FC_CTRL_REPAIR_MAX_ROUNDS=3`
 - 结果：`RC=0`，`repair chunks=49`，`repair rounds=3`，`fail_rounds=0`
 - 结论：已具备“有限轮次修复 + 超限失败”的控制面收敛机制。
+
+## 自动化
+- 新增脚本：`scripts/generate_repair_report.sh`
+- 用途：一键执行混合模式 repair 压测并生成 markdown 报告。
