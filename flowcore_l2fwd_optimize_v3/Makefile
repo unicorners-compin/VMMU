@@ -8,7 +8,7 @@ APP = l2fwd-plugin-host
 PLUGIN = libnv12_patcher.so
 
 # 主程序的所有 .c 源文件对应的 .o 文件
-APP_OBJS = build/main.o build/srv6.o build/flowscore_proto.o build/runtime.o build/runtime_client.o
+APP_OBJS = build/main.o build/srv6.o build/flowscore_proto.o build/runtime.o build/runtime_client.o build/vmmu_api.o
 # 插件的源文件更新为 .c 文件
 PLUGIN_OBJS = build/nv12_gray_patch.o
 
@@ -65,6 +65,10 @@ build/runtime.o: runtime.c runtime.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/runtime_client.o: runtime_client.c runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/vmmu_api.o: vmmu_api.c vmmu_api.h runtime_client.h runtime.h | build
 	@echo "Compiling C: $<"
 	$(CC) $(CFLAGS) -c $< -o $@
 

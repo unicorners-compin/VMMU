@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "runtime_client.h"
+
 /*
  * vmmu_ptr: 128-bit 统一地址语义
  * - hi: 远端标识（可映射 IPv6 高位/路由域）
@@ -20,6 +22,16 @@ typedef struct vmmu_commit_token {
     uint32_t epoch_id;
     uint32_t reserved;
 } vmmu_commit_token_t;
+
+/* 句柄管理 */
+vmmu_handle_t *vmmu_open(fc_runtime_exchange_fn fn,
+                         void *arg,
+                         const uint8_t peer_ip[16],
+                         uint64_t node_id,
+                         uint16_t session_id,
+                         uint16_t ack_window,
+                         uint32_t timeout_ms);
+void vmmu_close(vmmu_handle_t *h);
 
 /* 生命周期 */
 int vmmu_malloc(vmmu_handle_t *h, uint32_t bytes, vmmu_ptr_t *out_ptr);
