@@ -63,6 +63,7 @@ static fc_runtime_block_t g_blocks[FC_RUNTIME_MAX_BLOCKS];
 static uint32_t g_block_num;
 
 static fc_runtime_region_t g_regions[FC_RUNTIME_MAX_REGIONS];
+static uint16_t g_region_generation[FC_RUNTIME_MAX_REGIONS];
 static uint32_t g_next_region_id = 1;
 static fc_runtime_session_t g_sessions[FC_RUNTIME_MAX_SESSIONS];
 static int g_runtime_env_inited = 0;
@@ -148,10 +149,17 @@ static int alloc_find_block(uint64_t req_size, uint64_t *out_vaddr)
                 .size = size,
                 .used = 1,
             };
+            uint64_t old_start = b->start;
+            uint64_t old_size = b->size;
+            if (g_block_num >= FC_RUNTIME_MAX_BLOCKS)
+                return FC_RUNTIME_ENOMEM;
             b->start += size;
             b->size -= size;
-            if (blocks_insert(i, used) != 0)
+            if (blocks_insert(i, used) != 0) {
+                b->start = old_start;
+                b->size = old_size;
                 return FC_RUNTIME_ENOMEM;
+            }
             *out_vaddr = used.start;
             return FC_RUNTIME_OK;
         }
@@ -557,9 +565,10 @@ static int region_alloc(const uint8_t peer_ip[16], uint64_t vaddr, uint64_t size
         if (g_next_region_id == 0)
             g_next_region_id = 1;
 
-        r->generation++;
-        if (r->generation == 0)
-            r->generation = 1;
+        g_region_generation[i]++;
+        if (g_region_generation[i] == 0)
+            g_region_generation[i] = 1;
+        r->generation = g_region_generation[i];
 
         r->total_chunks = total_chunks;
         r->expected_chunks = total_chunks;
@@ -927,12 +936,17 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
             break;
         }
-        if (h.total_chunks != 0)
-            r->total_chunks = h.total_chunks;
-        if (h.total_chunks != 0)
-            r->expected_chunks = h.total_chunks;
-        if (h.ack_window != 0)
-            r->ack_window = h.ack_window;
+        if ((h.total_chunks != 0 && h.total_chunks != r->total_chunks) ||
+            (h.ack_window != 0 && h.ack_window != r->ack_window)) {
+            h.status = FC_RUNTIME_EINVAL;
+            send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
+            break;
+        }
+        if (h.offset > r->size || h.data_len > r->size - h.offset) {
+            h.status = FC_RUNTIME_ERANGE;
+            send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
+            break;
+        }
 
         h.status = block_find_range(h.vaddr, h.offset + h.data_len, &blk_idx);
         if (h.status != FC_RUNTIME_OK) {
@@ -1003,6 +1017,11 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
         }
         if (memcmp(r->peer_ip, h.peer_ip, 16) != 0 || r->vaddr != h.vaddr) {
             h.status = FC_RUNTIME_EINVAL;
+            send_ack = 1;
+            break;
+        }
+        if (h.offset > r->size || h.size > r->size - h.offset) {
+            h.status = FC_RUNTIME_ERANGE;
             send_ack = 1;
             break;
         }
