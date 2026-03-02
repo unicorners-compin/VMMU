@@ -276,10 +276,33 @@ int fc_runtime_client_init(struct fc_runtime_client *c,
     memset(c, 0, sizeof(*c));
     c->exchange = fn;
     c->arg = arg;
+    c->transport_kind = FC_RUNTIME_TRANSPORT_EXCHANGE_CB;
     c->timeout_ms = timeout_ms == 0 ? 100 : timeout_ms;
     c->req_seq = 1;
     c->session_id = 1;
     return FC_RUNTIME_OK;
+}
+
+int fc_runtime_client_set_transport_kind(struct fc_runtime_client *c, uint8_t kind)
+{
+    if (!c)
+        return FC_RUNTIME_EINVAL;
+    c->transport_kind = kind;
+    return FC_RUNTIME_OK;
+}
+
+const char *fc_runtime_client_transport_name(const struct fc_runtime_client *c)
+{
+    if (!c)
+        return "invalid";
+    switch (c->transport_kind) {
+    case FC_RUNTIME_TRANSPORT_EXCHANGE_CB:
+        return "exchange-callback";
+    case FC_RUNTIME_TRANSPORT_DPDK:
+        return "dpdk";
+    default:
+        return "unknown";
+    }
 }
 
 int fc_runtime_client_set_session(struct fc_runtime_client *c, uint16_t session_id)

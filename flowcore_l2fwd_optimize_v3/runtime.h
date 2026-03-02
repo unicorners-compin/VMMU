@@ -8,9 +8,25 @@
 #define FC_RUNTIME_MAGIC 0x46524354u
 #define FC_RUNTIME_VERSION 1u
 
-#define FC_RUNTIME_PAYLOAD_LEN 1088u
-#define FC_RUNTIME_HDR_LEN 64u
-#define FC_RUNTIME_DATA_MAX (FC_RUNTIME_PAYLOAD_LEN - FC_RUNTIME_HDR_LEN)
+/*
+ * Runtime frame register model (strict ABI):
+ * - reg0: 64B VMMU semantic/control header
+ * - reg1..reg16: 16 x 64B = 1024B payload area
+ * Total fixed wire payload: 1088B
+ *
+ * Note:
+ * - reg0 wire length is always fixed to 64B.
+ * - semantic usage inside reg0 can be opcode-specific, i.e. some fields may
+ *   be ignored for certain opcodes, but wire ABI cannot change.
+ */
+#define FC_RUNTIME_REG_BYTES 64u
+#define FC_RUNTIME_REG_TOTAL 17u
+#define FC_RUNTIME_REG_CTRL 1u
+#define FC_RUNTIME_REG_PAYLOAD (FC_RUNTIME_REG_TOTAL - FC_RUNTIME_REG_CTRL)
+
+#define FC_RUNTIME_HDR_LEN (FC_RUNTIME_REG_CTRL * FC_RUNTIME_REG_BYTES)
+#define FC_RUNTIME_DATA_MAX (FC_RUNTIME_REG_PAYLOAD * FC_RUNTIME_REG_BYTES)
+#define FC_RUNTIME_PAYLOAD_LEN (FC_RUNTIME_REG_TOTAL * FC_RUNTIME_REG_BYTES)
 #define FC_RUNTIME_ACK_EXT_TYPE_SACK 1u
 #define FC_RUNTIME_MAX_SACK_BLOCKS 32u
 #define FC_RUNTIME_CTRL_MAX_MISSING_BLOCKS 16u
@@ -61,6 +77,12 @@ struct fc_runtime_hdr {
     uint16_t ack_window;
     uint16_t session_id;
 } __attribute__((packed));
+
+_Static_assert(FC_RUNTIME_HDR_LEN == 64u, "reg0 must be exactly 64B");
+_Static_assert(FC_RUNTIME_DATA_MAX == 1024u, "reg1..reg16 must be exactly 1024B");
+_Static_assert(FC_RUNTIME_PAYLOAD_LEN == 1088u, "runtime wire payload must be exactly 1088B");
+_Static_assert(sizeof(struct fc_runtime_hdr) == FC_RUNTIME_HDR_LEN,
+               "fc_runtime_hdr must be exactly reg0 (64B)");
 
 int fc_runtime_init(size_t heap_bytes, uint64_t base_offset);
 void fc_runtime_fini(void);

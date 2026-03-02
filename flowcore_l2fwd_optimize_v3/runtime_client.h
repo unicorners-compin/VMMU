@@ -12,9 +12,16 @@ typedef int (*fc_runtime_exchange_fn)(const uint8_t *tx_payload,
                                       uint32_t timeout_ms,
                                       void *arg);
 
+enum fc_runtime_transport_kind {
+    FC_RUNTIME_TRANSPORT_EXCHANGE_CB = 0,
+    FC_RUNTIME_TRANSPORT_DPDK = 1,
+    FC_RUNTIME_TRANSPORT_UNKNOWN = 0xff,
+};
+
 struct fc_runtime_client {
     fc_runtime_exchange_fn exchange;
     void *arg;
+    uint8_t transport_kind;
     uint32_t req_seq;
     uint32_t timeout_ms;
     uint16_t session_id;
@@ -57,6 +64,8 @@ int fc_runtime_client_init(struct fc_runtime_client *c,
                            fc_runtime_exchange_fn fn,
                            void *arg,
                            uint32_t timeout_ms);
+int fc_runtime_client_set_transport_kind(struct fc_runtime_client *c, uint8_t kind);
+const char *fc_runtime_client_transport_name(const struct fc_runtime_client *c);
 
 int fc_runtime_client_set_session(struct fc_runtime_client *c, uint16_t session_id);
 

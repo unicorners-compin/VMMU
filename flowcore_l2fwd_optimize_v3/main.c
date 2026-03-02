@@ -215,7 +215,7 @@ void process_packet(struct rte_mbuf *m){
         return; // 负载异常
     }
 
-    /* Runtime channel: payload is fixed to 1088B with 64B control header */
+    /* Runtime ABI is fixed: reg0=64B semantic header, reg1..reg16=1024B payload (total 1088B). */
     if (fc_runtime_is_packet(data, data_len)) {
         int should_reply;
         if (seg_left > 0) {
