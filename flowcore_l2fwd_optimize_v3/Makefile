@@ -10,10 +10,10 @@ DEMO = vmmu-api-demo
 PLUGIN = libnv12_patcher.so
 
 # 主程序的所有 .c 源文件对应的 .o 文件
-APP_OBJS = build/main.o build/srv6.o build/flowscore_proto.o build/runtime.o build/runtime_client.o build/vmmu_api.o
+APP_OBJS = build/main.o build/srv6.o build/flowscore_proto.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 # 插件的源文件更新为 .c 文件
 PLUGIN_OBJS = build/nv12_gray_patch.o
-DEMO_OBJS = build/vmmu_api_demo.o build/runtime.o build/runtime_client.o build/vmmu_api.o
+DEMO_OBJS = build/vmmu_api_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 
 # DPDK 的编译和链接标志 (通过 pkg-config 获取)
 DPDK_CFLAGS = $(shell pkg-config --cflags libdpdk)
@@ -72,6 +72,14 @@ build/runtime.o: runtime.c runtime.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/runtime_client.o: runtime_client.c runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/runtime_client_dpdk.o: runtime_client_dpdk.c runtime_client.h runtime_dpdk_transport.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/runtime_dpdk_transport.o: runtime_dpdk_transport.c runtime_dpdk_transport.h runtime.h | build
 	@echo "Compiling C: $<"
 	$(CC) $(CFLAGS) -c $< -o $@
 

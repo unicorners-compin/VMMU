@@ -60,10 +60,15 @@ struct fc_runtime_query_result {
     uint16_t epoch_id_echo;
 };
 
+struct fc_runtime_dpdk_transport;
+
 int fc_runtime_client_init(struct fc_runtime_client *c,
                            fc_runtime_exchange_fn fn,
                            void *arg,
                            uint32_t timeout_ms);
+int fc_runtime_client_init_dpdk(struct fc_runtime_client *c,
+                                struct fc_runtime_dpdk_transport *dpdk,
+                                uint32_t timeout_ms);
 int fc_runtime_client_set_transport_kind(struct fc_runtime_client *c, uint8_t kind);
 const char *fc_runtime_client_transport_name(const struct fc_runtime_client *c);
 
