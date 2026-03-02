@@ -9,8 +9,10 @@
    - 固定承载 `1088B` runtime payload。
 2. 新增客户端初始化接口：
    - `fc_runtime_client_init_dpdk(...)`
-3. Makefile 纳入新对象文件，保证 demo 链接可用。
-4. 采纳顾问建议，在 DPDK 接收侧增加 `req_id/opcode/session` 匹配过滤，降低误收包风险。
+3. 新增 VMMU 语义层直连入口：
+   - `vmmu_open_dpdk(...)`
+4. Makefile 纳入新对象文件，保证 demo 链接可用。
+5. 采纳顾问建议，在 DPDK 接收侧增加 `req_id/opcode/session` 匹配过滤，降低误收包风险。
 
 ## 验证
 - `runtime_dpdk_transport.c` 语法检查通过。

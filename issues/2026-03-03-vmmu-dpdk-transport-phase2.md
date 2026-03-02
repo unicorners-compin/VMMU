@@ -11,10 +11,13 @@
 2. 新增客户端 DPDK 初始化入口：
    - `fc_runtime_client_init_dpdk(...)`
    - 文件：`runtime_client_dpdk.c`
-3. Makefile 接入：
+3. 新增 VMMU API 入口：
+   - `vmmu_open_dpdk(...)`
+   - 文件：`vmmu_api.c/.h`
+4. Makefile 接入：
    - `runtime_client_dpdk.o`
    - `runtime_dpdk_transport.o`
-4. `vmmu-api-demo` 编译通过，证明链接链路可用。
+5. `vmmu-api-demo` 编译通过，证明链接链路可用。
 
 ## 设计说明
 - DPDK 后端采用 `rte_eth_tx_burst/rte_eth_rx_burst` 收发。

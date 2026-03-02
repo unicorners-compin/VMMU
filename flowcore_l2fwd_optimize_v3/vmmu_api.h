@@ -6,6 +6,8 @@
 
 #include "runtime_client.h"
 
+struct fc_runtime_dpdk_transport;
+
 /*
  * vmmu_ptr: 128-bit 统一地址语义
  * - hi: 远端标识（可映射 IPv6 高位/路由域）
@@ -33,6 +35,12 @@ vmmu_handle_t *vmmu_open(fc_runtime_exchange_fn fn,
                          uint16_t session_id,
                          uint16_t ack_window,
                          uint32_t timeout_ms);
+vmmu_handle_t *vmmu_open_dpdk(struct fc_runtime_dpdk_transport *dpdk,
+                              const uint8_t peer_ip[16],
+                              vmmu_ipv6_token_t token64,
+                              uint16_t session_id,
+                              uint16_t ack_window,
+                              uint32_t timeout_ms);
 void vmmu_close(vmmu_handle_t *h);
 int vmmu_bind_peer(vmmu_handle_t *h, vmmu_ipv6_token_t token64, const uint8_t peer_ip[16]);
 

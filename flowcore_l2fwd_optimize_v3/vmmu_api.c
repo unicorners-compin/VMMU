@@ -6,6 +6,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "runtime_dpdk_transport.h"
+
 #define VMMU_MAX_SLOTS 128u
 #define VMMU_MAX_PEERS 64u
 
@@ -114,6 +116,47 @@ vmmu_handle_t *vmmu_open(fc_runtime_exchange_fn fn,
     h->next_epoch_id = 1;
 
     err = fc_runtime_client_init(&h->client, fn, arg, timeout_ms);
+    if (err != FC_RUNTIME_OK) {
+        free(h);
+        return NULL;
+    }
+    err = fc_runtime_client_set_session(&h->client, session_id);
+    if (err != FC_RUNTIME_OK) {
+        free(h);
+        return NULL;
+    }
+
+    err = vmmu_bind_peer(h, token64, peer_ip);
+    if (err != FC_RUNTIME_OK) {
+        free(h);
+        return NULL;
+    }
+
+    return h;
+}
+
+vmmu_handle_t *vmmu_open_dpdk(struct fc_runtime_dpdk_transport *dpdk,
+                              const uint8_t peer_ip[16],
+                              vmmu_ipv6_token_t token64,
+                              uint16_t session_id,
+                              uint16_t ack_window,
+                              uint32_t timeout_ms)
+{
+    vmmu_handle_t *h;
+    int err;
+
+    if (!dpdk || !peer_ip || session_id == 0)
+        return NULL;
+
+    h = (vmmu_handle_t *)calloc(1, sizeof(*h));
+    if (!h)
+        return NULL;
+
+    h->default_token64 = token64;
+    h->ack_window = ack_window == 0 ? 64 : ack_window;
+    h->next_epoch_id = 1;
+
+    err = fc_runtime_client_init_dpdk(&h->client, dpdk, timeout_ms);
     if (err != FC_RUNTIME_OK) {
         free(h);
         return NULL;
