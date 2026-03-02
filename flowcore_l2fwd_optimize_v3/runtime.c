@@ -490,28 +490,40 @@ static uint16_t build_write_ack_ext(const fc_runtime_region_t *r, uint8_t *data)
     return used_len;
 }
 
-static void update_shadow_bitmap(fc_runtime_region_t *r, uint32_t data_bytes, uint16_t chunk_id)
+static int update_shadow_bitmap(fc_runtime_region_t *r, uint32_t data_bytes,
+                                uint16_t total_chunks, uint16_t chunk_id)
 {
     uint64_t bitmap_base;
+    uint64_t bitmap_bytes;
     uint32_t block_id;
     uint32_t bit_id;
     uint64_t shadow_off;
     uint8_t *shadow_ptr = NULL;
 
-    if (!r || data_bytes == 0)
-        return;
+    if (!r || data_bytes == 0 || total_chunks == 0)
+        return FC_RUNTIME_EINVAL;
+    if (chunk_id >= total_chunks)
+        return FC_RUNTIME_EINVAL;
 
     bitmap_base = align_up_u64((uint64_t)data_bytes, FC_RUNTIME_DATA_MAX);
+    bitmap_bytes = (uint64_t)((total_chunks + FC_RUNTIME_BITMAP_BLOCK_BITS - 1u) /
+                              FC_RUNTIME_BITMAP_BLOCK_BITS) * FC_RUNTIME_BITMAP_BLOCK_BYTES;
+    if (bitmap_base > UINT64_MAX - bitmap_bytes)
+        return FC_RUNTIME_ERANGE;
+    if (bitmap_base + bitmap_bytes > r->size)
+        return FC_RUNTIME_ENOSPACE;
+
     block_id = (uint32_t)chunk_id / FC_RUNTIME_BITMAP_BLOCK_BITS;
     bit_id = (uint32_t)chunk_id % FC_RUNTIME_BITMAP_BLOCK_BITS;
     shadow_off = bitmap_base + (uint64_t)block_id * FC_RUNTIME_BITMAP_BLOCK_BYTES;
     if (shadow_off + FC_RUNTIME_BITMAP_BLOCK_BYTES > r->size)
-        return;
+        return FC_RUNTIME_ERANGE;
 
     if (vaddr_to_ptr(r->vaddr + shadow_off, FC_RUNTIME_BITMAP_BLOCK_BYTES, &shadow_ptr) != FC_RUNTIME_OK)
-        return;
+        return FC_RUNTIME_ERANGE;
 
     shadow_ptr[bit_id / 8u] |= (uint8_t)(1u << (bit_id % 8u));
+    return FC_RUNTIME_OK;
 }
 
 static void send_doorbell(const fc_runtime_region_t *r)
@@ -936,11 +948,23 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
             break;
         }
-        if ((h.total_chunks != 0 && h.total_chunks != r->total_chunks) ||
-            (h.ack_window != 0 && h.ack_window != r->ack_window)) {
-            h.status = FC_RUNTIME_EINVAL;
-            send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
-            break;
+        if (h.opcode == FC_RUNTIME_OP_WRITE) {
+            if ((h.total_chunks != 0 && h.total_chunks != r->total_chunks) ||
+                (h.ack_window != 0 && h.ack_window != r->ack_window)) {
+                h.status = FC_RUNTIME_EINVAL;
+                send_ack = 1;
+                break;
+            }
+        } else {
+            if (h.total_chunks == 0 || h.total_chunks > r->total_chunks) {
+                h.status = FC_RUNTIME_EINVAL;
+                send_ack = 0;
+                break;
+            }
+            r->total_chunks = h.total_chunks;
+            r->expected_chunks = h.total_chunks;
+            if (h.ack_window != 0)
+                r->ack_window = h.ack_window;
         }
         if (h.offset > r->size || h.data_len > r->size - h.offset) {
             h.status = FC_RUNTIME_ERANGE;
@@ -977,8 +1001,11 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             (r->expected_chunks != 0 && h.chunk_id + 1u >= r->expected_chunks)) {
             r->epoch_last_seen = 1;
         }
-        if (!g_skip_shadow_bitmap && h.opcode == FC_RUNTIME_OP_WRITE_UNRELIABLE)
-            update_shadow_bitmap(r, h.size, h.chunk_id);
+        if (!g_skip_shadow_bitmap && h.opcode == FC_RUNTIME_OP_WRITE_UNRELIABLE) {
+            int bm_err = update_shadow_bitmap(r, h.size, h.total_chunks, h.chunk_id);
+            if (bm_err != FC_RUNTIME_OK)
+                h.status = bm_err;
+        }
 
         if (h.opcode == FC_RUNTIME_OP_WRITE && (h.flags & FC_RUNTIME_F_ACK) != 0)
             send_ack = 1;
@@ -1058,10 +1085,9 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             send_ack = 1;
             break;
         }
-        contiguous = (r->epoch_last_seen && r->expected_chunks != 0 &&
-                      r->received_chunks >= r->expected_chunks) ? r->expected_chunks : 0;
+        contiguous = region_cumulative_ack(r);
         highest = r->highest_seen_chunk;
-        if (h.chunk_id >= r->total_chunks || (contiguous != 0 && h.chunk_id + 1u > contiguous))
+        if (h.chunk_id >= r->total_chunks || h.chunk_id + 1u > contiguous)
             h.status = FC_RUNTIME_ERANGE;
         h.offset = contiguous;
         h.chunk_id = highest;
@@ -1091,8 +1117,7 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
             send_ack = 1;
             break;
         }
-        contiguous = (r->epoch_last_seen && r->expected_chunks != 0 &&
-                      r->received_chunks >= r->expected_chunks) ? r->expected_chunks : 0;
+        contiguous = region_cumulative_ack(r);
         highest = r->highest_seen_chunk;
         h.offset = contiguous;
         h.chunk_id = highest;
@@ -1154,9 +1179,8 @@ int fc_runtime_ctrl_commit(uint32_t region_id, uint16_t generation, uint16_t end
     if (!r)
         return FC_RUNTIME_ENOTFOUND;
 
-    contiguous = (r->epoch_last_seen && r->expected_chunks != 0 &&
-                  r->received_chunks >= r->expected_chunks) ? r->expected_chunks : 0;
-    if (end_chunk >= r->total_chunks || (contiguous != 0 && end_chunk + 1u > contiguous))
+    contiguous = region_cumulative_ack(r);
+    if (end_chunk >= r->total_chunks || end_chunk + 1u > contiguous)
         return FC_RUNTIME_ERANGE;
     out->contiguous_chunks = contiguous;
     out->highest_seen_chunk = r->highest_seen_chunk;
@@ -1183,8 +1207,7 @@ int fc_runtime_ctrl_query(uint32_t region_id, uint16_t generation,
     if (!r)
         return FC_RUNTIME_ENOTFOUND;
 
-    contiguous = (r->epoch_last_seen && r->expected_chunks != 0 &&
-                  r->received_chunks >= r->expected_chunks) ? r->expected_chunks : 0;
+    contiguous = region_cumulative_ack(r);
     out->contiguous_chunks = contiguous;
     out->highest_seen_chunk = r->highest_seen_chunk;
     out->total_chunks = r->total_chunks;
