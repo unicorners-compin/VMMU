@@ -26,9 +26,10 @@ PASS: bytes=4096 epoch=...
 
 `vmmu_open -> vmmu_malloc -> vmmu_store -> vmmu_commit -> vmmu_wait -> vmmu_load -> vmmu_free -> vmmu_close`
 
+其中 `ptr.hi` 是 `ipv6_token_64`，由 `vmmu_open/vmmu_bind_peer` 绑定到 full IPv6。
+
 ## 4. 常见误区
 
 1. `vmmu_ptr` 不是本地可解引用指针，只能通过 `vmmu_store/vmmu_load` 访问。
 2. `vmmu_wait` 需要超时参数，避免无限阻塞。
 3. `vmmu_load` 内部已做分段读取，调用方不需要按 `FC_RUNTIME_DATA_MAX` 手动切片。
-

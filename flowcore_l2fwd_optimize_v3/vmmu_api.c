@@ -7,6 +7,13 @@
 #include <unistd.h>
 
 #define VMMU_MAX_SLOTS 128u
+#define VMMU_MAX_PEERS 64u
+
+struct vmmu_peer {
+    uint8_t used;
+    vmmu_ipv6_token_t token64;
+    uint8_t peer_ip[16];
+};
 
 struct vmmu_slot {
     uint8_t used;
@@ -16,12 +23,39 @@ struct vmmu_slot {
 
 struct vmmu_handle {
     struct fc_runtime_client client;
-    uint8_t peer_ip[16];
-    uint64_t node_id;
+    vmmu_ipv6_token_t default_token64;
     uint16_t ack_window;
     uint32_t next_epoch_id;
+    struct vmmu_peer peers[VMMU_MAX_PEERS];
     struct vmmu_slot slots[VMMU_MAX_SLOTS];
 };
+
+static struct vmmu_peer *find_peer(vmmu_handle_t *h, vmmu_ipv6_token_t token64)
+{
+    uint32_t i;
+    if (!h)
+        return NULL;
+    for (i = 0; i < VMMU_MAX_PEERS; i++) {
+        struct vmmu_peer *p = &h->peers[i];
+        if (!p->used)
+            continue;
+        if (p->token64 == token64)
+            return p;
+    }
+    return NULL;
+}
+
+static struct vmmu_peer *alloc_peer(vmmu_handle_t *h)
+{
+    uint32_t i;
+    if (!h)
+        return NULL;
+    for (i = 0; i < VMMU_MAX_PEERS; i++) {
+        if (!h->peers[i].used)
+            return &h->peers[i];
+    }
+    return NULL;
+}
 
 static struct vmmu_slot *find_slot(vmmu_handle_t *h, vmmu_ptr_t ptr)
 {
@@ -60,7 +94,7 @@ static uint64_t monotonic_ms(void)
 vmmu_handle_t *vmmu_open(fc_runtime_exchange_fn fn,
                          void *arg,
                          const uint8_t peer_ip[16],
-                         uint64_t node_id,
+                         vmmu_ipv6_token_t token64,
                          uint16_t session_id,
                          uint16_t ack_window,
                          uint32_t timeout_ms)
@@ -75,8 +109,7 @@ vmmu_handle_t *vmmu_open(fc_runtime_exchange_fn fn,
     if (!h)
         return NULL;
 
-    memcpy(h->peer_ip, peer_ip, 16);
-    h->node_id = node_id;
+    h->default_token64 = token64;
     h->ack_window = ack_window == 0 ? 64 : ack_window;
     h->next_epoch_id = 1;
 
@@ -86,6 +119,12 @@ vmmu_handle_t *vmmu_open(fc_runtime_exchange_fn fn,
         return NULL;
     }
     err = fc_runtime_client_set_session(&h->client, session_id);
+    if (err != FC_RUNTIME_OK) {
+        free(h);
+        return NULL;
+    }
+
+    err = vmmu_bind_peer(h, token64, peer_ip);
     if (err != FC_RUNTIME_OK) {
         free(h);
         return NULL;
@@ -108,23 +147,54 @@ void vmmu_close(vmmu_handle_t *h)
 
 int vmmu_malloc(vmmu_handle_t *h, uint32_t bytes, vmmu_ptr_t *out_ptr)
 {
+    if (!h)
+        return FC_RUNTIME_EINVAL;
+    return vmmu_malloc_on(h, h->default_token64, bytes, out_ptr);
+}
+
+int vmmu_bind_peer(vmmu_handle_t *h, vmmu_ipv6_token_t token64, const uint8_t peer_ip[16])
+{
+    struct vmmu_peer *p;
+    if (!h || !peer_ip)
+        return FC_RUNTIME_EINVAL;
+    p = find_peer(h, token64);
+    if (p) {
+        memcpy(p->peer_ip, peer_ip, 16);
+        return FC_RUNTIME_OK;
+    }
+    p = alloc_peer(h);
+    if (!p)
+        return FC_RUNTIME_ENOSPACE;
+    memset(p, 0, sizeof(*p));
+    p->used = 1;
+    p->token64 = token64;
+    memcpy(p->peer_ip, peer_ip, 16);
+    return FC_RUNTIME_OK;
+}
+
+int vmmu_malloc_on(vmmu_handle_t *h, vmmu_ipv6_token_t token64, uint32_t bytes, vmmu_ptr_t *out_ptr)
+{
     struct vmmu_slot *slot;
+    struct vmmu_peer *peer;
     int err;
 
     if (!h || !out_ptr || bytes == 0)
         return FC_RUNTIME_EINVAL;
+    peer = find_peer(h, token64);
+    if (!peer)
+        return FC_RUNTIME_ENOTFOUND;
 
     slot = alloc_slot(h);
     if (!slot)
         return FC_RUNTIME_ENOSPACE;
 
     memset(slot, 0, sizeof(*slot));
-    err = fc_runtime_client_remote_malloc(&h->client, h->peer_ip, bytes, h->ack_window, &slot->mem);
+    err = fc_runtime_client_remote_malloc(&h->client, peer->peer_ip, bytes, h->ack_window, &slot->mem);
     if (err != FC_RUNTIME_OK)
         return err;
 
     slot->used = 1;
-    slot->ptr.hi = h->node_id;
+    slot->ptr.hi = token64;
     slot->ptr.lo = slot->mem.vaddr;
     *out_ptr = slot->ptr;
     return FC_RUNTIME_OK;

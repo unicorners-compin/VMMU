@@ -16,6 +16,8 @@ typedef struct vmmu_ptr {
     uint64_t lo;
 } vmmu_ptr_t;
 
+typedef uint64_t vmmu_ipv6_token_t;
+
 typedef struct vmmu_handle vmmu_handle_t;
 
 typedef struct vmmu_commit_token {
@@ -27,14 +29,16 @@ typedef struct vmmu_commit_token {
 vmmu_handle_t *vmmu_open(fc_runtime_exchange_fn fn,
                          void *arg,
                          const uint8_t peer_ip[16],
-                         uint64_t node_id,
+                         vmmu_ipv6_token_t token64,
                          uint16_t session_id,
                          uint16_t ack_window,
                          uint32_t timeout_ms);
 void vmmu_close(vmmu_handle_t *h);
+int vmmu_bind_peer(vmmu_handle_t *h, vmmu_ipv6_token_t token64, const uint8_t peer_ip[16]);
 
 /* 生命周期 */
 int vmmu_malloc(vmmu_handle_t *h, uint32_t bytes, vmmu_ptr_t *out_ptr);
+int vmmu_malloc_on(vmmu_handle_t *h, vmmu_ipv6_token_t token64, uint32_t bytes, vmmu_ptr_t *out_ptr);
 int vmmu_free(vmmu_handle_t *h, vmmu_ptr_t ptr);
 
 /* 远端内存访问（上层按本地内存语义调用） */
