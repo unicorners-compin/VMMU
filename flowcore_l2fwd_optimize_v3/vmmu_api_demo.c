@@ -5,9 +5,17 @@
 #include <string.h>
 
 #include <rte_eal.h>
+#include <rte_ethdev.h>
+#include <rte_mbuf.h>
 
 #include "runtime.h"
+#include "runtime_dpdk_transport.h"
 #include "vmmu_api.h"
+
+enum demo_transport_mode {
+    DEMO_TRANSPORT_MOCK = 0,
+    DEMO_TRANSPORT_DPDK = 1,
+};
 
 static int mock_exchange(const uint8_t *tx_payload,
                          uint16_t tx_len,
@@ -41,11 +49,86 @@ static int mock_exchange(const uint8_t *tx_payload,
     return 0;
 }
 
+static int parse_transport_mode(const char *s, enum demo_transport_mode *out)
+{
+    if (!s || !out)
+        return -1;
+    if (strcmp(s, "mock") == 0) {
+        *out = DEMO_TRANSPORT_MOCK;
+        return 0;
+    }
+    if (strcmp(s, "dpdk") == 0) {
+        *out = DEMO_TRANSPORT_DPDK;
+        return 0;
+    }
+    return -1;
+}
+
+static int parse_u16_env(const char *name, uint16_t *out, uint16_t defval)
+{
+    const char *v = getenv(name);
+    char *end = NULL;
+    unsigned long n;
+
+    if (!out)
+        return -1;
+    if (!v || v[0] == '\0') {
+        *out = defval;
+        return 0;
+    }
+    n = strtoul(v, &end, 0);
+    if (!end || *end != '\0' || n > 0xffffu)
+        return -1;
+    *out = (uint16_t)n;
+    return 0;
+}
+
+static int parse_mac_env(const char *name, struct rte_ether_addr *out)
+{
+    const char *v = getenv(name);
+    if (!v || v[0] == '\0' || !out)
+        return -1;
+    return rte_ether_unformat_addr(v, out);
+}
+
+static int setup_dpdk_port(uint16_t port_id,
+                           uint16_t rxq,
+                           uint16_t txq,
+                           struct rte_mempool *mp)
+{
+    struct rte_eth_conf conf;
+    uint16_t nports;
+    int err;
+
+    nports = rte_eth_dev_count_avail();
+    if (port_id >= nports)
+        return -1;
+
+    memset(&conf, 0, sizeof(conf));
+    err = rte_eth_dev_configure(port_id, (uint16_t)(rxq + 1u), (uint16_t)(txq + 1u), &conf);
+    if (err < 0)
+        return err;
+    err = rte_eth_rx_queue_setup(port_id, rxq, 1024, rte_eth_dev_socket_id(port_id), NULL, mp);
+    if (err < 0)
+        return err;
+    err = rte_eth_tx_queue_setup(port_id, txq, 1024, rte_eth_dev_socket_id(port_id), NULL);
+    if (err < 0)
+        return err;
+    err = rte_eth_dev_start(port_id);
+    if (err < 0)
+        return err;
+    rte_eth_promiscuous_enable(port_id);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     char lcore_arg[16];
     char *lcore_env;
-    char *eal_argv[] = {"vmmu-api-demo", "--no-huge", "--no-pci", "--no-shconf", "--no-telemetry", "-l", lcore_arg, "-n", "1"};
+    char *eal_argv_mock[] = {"vmmu-api-demo", "--no-huge", "--no-pci", "--no-shconf", "--no-telemetry", "-l", lcore_arg, "-n", "1"};
+    char *eal_argv_dpdk[] = {"vmmu-api-demo", "--no-huge", "--no-shconf", "--no-telemetry", "-l", lcore_arg, "-n", "1"};
+    char **eal_argv = eal_argv_mock;
+    int eal_argc = (int)(sizeof(eal_argv_mock) / sizeof(eal_argv_mock[0]));
     uint8_t peer_ip[16] = {0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b};
     size_t heap_candidates[] = {
         64ULL * 1024ULL * 1024ULL,
@@ -58,13 +141,28 @@ int main(int argc, char **argv)
     vmmu_commit_token_t tok;
     uint8_t *src = NULL;
     uint8_t *dst = NULL;
+    enum demo_transport_mode mode = DEMO_TRANSPORT_MOCK;
+    struct fc_runtime_dpdk_transport dpdk_transport;
+    struct fc_runtime_dpdk_transport_cfg dpdk_cfg;
+    struct rte_mempool *dpdk_mp = NULL;
+    struct rte_ether_addr src_mac;
+    struct rte_ether_addr dst_mac;
+    uint16_t dpdk_port = 0;
+    uint16_t dpdk_rxq = 0;
+    uint16_t dpdk_txq = 0;
+    uint16_t ether_type = FC_RUNTIME_DPDK_DEFAULT_ETHER_TYPE;
     uint32_t bytes = 4096;
+    int port_started = 0;
     int err;
 
     if (argc > 1)
         bytes = (uint32_t)strtoul(argv[1], NULL, 10);
+    if (argc > 2 && parse_transport_mode(argv[2], &mode) != 0) {
+        printf("usage: %s [bytes] [mock|dpdk]\n", argv[0]);
+        return 1;
+    }
     if (bytes == 0) {
-        printf("usage: %s [bytes]\n", argv[0]);
+        printf("usage: %s [bytes] [mock|dpdk]\n", argv[0]);
         return 1;
     }
 
@@ -74,13 +172,19 @@ int main(int argc, char **argv)
     else
         snprintf(lcore_arg, sizeof(lcore_arg), "1");
 
+    if (mode == DEMO_TRANSPORT_DPDK) {
+        eal_argv = eal_argv_dpdk;
+        eal_argc = (int)(sizeof(eal_argv_dpdk) / sizeof(eal_argv_dpdk[0]));
+    }
+
     setenv("XDG_RUNTIME_DIR", "/tmp", 1);
 
-    if (rte_eal_init((int)(sizeof(eal_argv) / sizeof(eal_argv[0])), eal_argv) < 0) {
+    if (rte_eal_init(eal_argc, eal_argv) < 0) {
         printf("FAIL: rte_eal_init\n");
         return 2;
     }
-    {
+
+    if (mode == DEMO_TRANSPORT_MOCK) {
         uint32_t i;
         int inited = 0;
         for (i = 0; i < sizeof(heap_candidates) / sizeof(heap_candidates[0]); i++) {
@@ -93,23 +197,67 @@ int main(int argc, char **argv)
             printf("FAIL: fc_runtime_init\n");
             return 3;
         }
+    } else {
+        if (parse_u16_env("VMMU_DPDK_PORT", &dpdk_port, 0) != 0 ||
+            parse_u16_env("VMMU_DPDK_RXQ", &dpdk_rxq, 0) != 0 ||
+            parse_u16_env("VMMU_DPDK_TXQ", &dpdk_txq, 0) != 0 ||
+            parse_u16_env("VMMU_DPDK_ETHER_TYPE", &ether_type, FC_RUNTIME_DPDK_DEFAULT_ETHER_TYPE) != 0) {
+            printf("FAIL: invalid VMMU_DPDK_* env\n");
+            return 4;
+        }
+        if (parse_mac_env("VMMU_DPDK_DST_MAC", &dst_mac) != 0) {
+            printf("FAIL: VMMU_DPDK_DST_MAC is required in dpdk mode\n");
+            return 5;
+        }
+        dpdk_mp = rte_pktmbuf_pool_create("vmmu_demo_mp", 8192, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
+        if (!dpdk_mp) {
+            printf("FAIL: rte_pktmbuf_pool_create\n");
+            return 6;
+        }
+        err = setup_dpdk_port(dpdk_port, dpdk_rxq, dpdk_txq, dpdk_mp);
+        if (err < 0) {
+            printf("FAIL: setup_dpdk_port err=%d\n", err);
+            return 7;
+        }
+        port_started = 1;
+        if (rte_eth_macaddr_get(dpdk_port, &src_mac) != 0) {
+            printf("FAIL: rte_eth_macaddr_get\n");
+            return 8;
+        }
+        memset(&dpdk_cfg, 0, sizeof(dpdk_cfg));
+        dpdk_cfg.port_id = dpdk_port;
+        dpdk_cfg.rx_queue_id = dpdk_rxq;
+        dpdk_cfg.tx_queue_id = dpdk_txq;
+        dpdk_cfg.mbuf_pool = dpdk_mp;
+        dpdk_cfg.src_mac = src_mac;
+        dpdk_cfg.dst_mac = dst_mac;
+        dpdk_cfg.ether_type = ether_type;
+        dpdk_cfg.rx_burst_size = 32;
+        if (fc_runtime_dpdk_transport_init(&dpdk_transport, &dpdk_cfg) != 0) {
+            printf("FAIL: fc_runtime_dpdk_transport_init\n");
+            return 9;
+        }
     }
 
     src = (uint8_t *)malloc(bytes);
     dst = (uint8_t *)malloc(bytes);
     if (!src || !dst) {
         printf("FAIL: malloc buffers\n");
-        err = 4;
+        err = 10;
         goto out;
     }
     for (uint32_t i = 0; i < bytes; i++)
         src[i] = (uint8_t)(i & 0xffu);
     memset(dst, 0, bytes);
 
-    h = vmmu_open(mock_exchange, NULL, peer_ip, 0x0bull, 1, 64, 1000);
+    if (mode == DEMO_TRANSPORT_DPDK)
+        h = vmmu_open_dpdk(&dpdk_transport, peer_ip, 0x0bull, 1, 64, 1000);
+    else
+        h = vmmu_open(mock_exchange, NULL, peer_ip, 0x0bull, 1, 64, 1000);
+
     if (!h) {
         printf("FAIL: vmmu_open\n");
-        err = 5;
+        err = 11;
         goto out;
     }
 
@@ -145,7 +293,7 @@ int main(int argc, char **argv)
 
     if (memcmp(src, dst, bytes) != 0) {
         printf("FAIL: verify mismatch\n");
-        err = 6;
+        err = 12;
         goto out;
     }
 
@@ -155,7 +303,8 @@ int main(int argc, char **argv)
         goto out;
     }
 
-    printf("PASS: bytes=%u epoch=%u\n", bytes, tok.epoch_id);
+    printf("PASS: bytes=%u epoch=%u transport=%s\n",
+           bytes, tok.epoch_id, mode == DEMO_TRANSPORT_DPDK ? "dpdk" : "mock");
     err = 0;
 
 out:
@@ -163,6 +312,11 @@ out:
         vmmu_close(h);
     free(src);
     free(dst);
-    fc_runtime_fini();
+    if (mode == DEMO_TRANSPORT_MOCK)
+        fc_runtime_fini();
+    if (mode == DEMO_TRANSPORT_DPDK && port_started) {
+        rte_eth_dev_stop(dpdk_port);
+        rte_eth_dev_close(dpdk_port);
+    }
     return err;
 }
