@@ -14,6 +14,7 @@
    - `VMMU_DPDK_TXQ`（默认0）
    - `VMMU_DPDK_ETHER_TYPE`（默认`0x88B5`）
    - `VMMU_DPDK_DST_MAC`（必填）
+   - `VMMU_DPDK_EAL_ARGS`（可选，追加 EAL 参数，如 vdev）
 3. demo 内部接入：
    - DPDK 端口初始化（queue setup / dev start）
    - `fc_runtime_dpdk_transport_init(...)`

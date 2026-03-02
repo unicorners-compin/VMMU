@@ -17,6 +17,8 @@ enum demo_transport_mode {
     DEMO_TRANSPORT_DPDK = 1,
 };
 
+#define FC_EAL_ARGV_MAX 64
+
 static int mock_exchange(const uint8_t *tx_payload,
                          uint16_t tx_len,
                          uint8_t *rx_payload,
@@ -91,6 +93,46 @@ static int parse_mac_env(const char *name, struct rte_ether_addr *out)
     return rte_ether_unformat_addr(v, out);
 }
 
+static int build_eal_argv(char **base,
+                          int base_argc,
+                          const char *extra,
+                          char **out_argv,
+                          int out_max,
+                          char **extra_buf_out)
+{
+    int argc = 0;
+    char *tok;
+    char *save = NULL;
+    char *dup = NULL;
+
+    if (!base || !out_argv || out_max <= 0)
+        return -1;
+    for (int i = 0; i < base_argc && argc < out_max; i++)
+        out_argv[argc++] = base[i];
+    if (!extra || extra[0] == '\0') {
+        if (extra_buf_out)
+            *extra_buf_out = NULL;
+        return argc;
+    }
+    dup = strdup(extra);
+    if (!dup)
+        return -1;
+    tok = strtok_r(dup, " \t", &save);
+    while (tok) {
+        if (argc >= out_max) {
+            free(dup);
+            return -1;
+        }
+        out_argv[argc++] = tok;
+        tok = strtok_r(NULL, " \t", &save);
+    }
+    if (extra_buf_out)
+        *extra_buf_out = dup;
+    else
+        free(dup);
+    return argc;
+}
+
 static int setup_dpdk_port(uint16_t port_id,
                            uint16_t rxq,
                            uint16_t txq,
@@ -127,6 +169,9 @@ int main(int argc, char **argv)
     char *lcore_env;
     char *eal_argv_mock[] = {"vmmu-api-demo", "--no-huge", "--no-pci", "--no-shconf", "--no-telemetry", "-l", lcore_arg, "-n", "1"};
     char *eal_argv_dpdk[] = {"vmmu-api-demo", "--no-huge", "--no-shconf", "--no-telemetry", "-l", lcore_arg, "-n", "1"};
+    char *eal_argv_buf[FC_EAL_ARGV_MAX];
+    char *eal_extra_dup = NULL;
+    const char *eal_extra = getenv("VMMU_DPDK_EAL_ARGS");
     char **eal_argv = eal_argv_mock;
     int eal_argc = (int)(sizeof(eal_argv_mock) / sizeof(eal_argv_mock[0]));
     uint8_t peer_ip[16] = {0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b};
@@ -173,14 +218,24 @@ int main(int argc, char **argv)
         snprintf(lcore_arg, sizeof(lcore_arg), "1");
 
     if (mode == DEMO_TRANSPORT_DPDK) {
-        eal_argv = eal_argv_dpdk;
-        eal_argc = (int)(sizeof(eal_argv_dpdk) / sizeof(eal_argv_dpdk[0]));
+        eal_argc = build_eal_argv(eal_argv_dpdk,
+                                  (int)(sizeof(eal_argv_dpdk) / sizeof(eal_argv_dpdk[0])),
+                                  eal_extra,
+                                  eal_argv_buf,
+                                  FC_EAL_ARGV_MAX,
+                                  &eal_extra_dup);
+        if (eal_argc < 0) {
+            printf("FAIL: invalid VMMU_DPDK_EAL_ARGS\n");
+            return 2;
+        }
+        eal_argv = eal_argv_buf;
     }
 
     setenv("XDG_RUNTIME_DIR", "/tmp", 1);
 
     if (rte_eal_init(eal_argc, eal_argv) < 0) {
         printf("FAIL: rte_eal_init\n");
+        free(eal_extra_dup);
         return 2;
     }
 
@@ -318,5 +373,6 @@ out:
         rte_eth_dev_stop(dpdk_port);
         rte_eth_dev_close(dpdk_port);
     }
+    free(eal_extra_dup);
     return err;
 }

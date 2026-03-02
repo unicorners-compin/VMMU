@@ -18,6 +18,8 @@ export VMMU_DPDK_RXQ=0
 export VMMU_DPDK_TXQ=0
 export VMMU_DPDK_ETHER_TYPE=0x88B5
 export VMMU_DPDK_DST_MAC=02:11:22:33:44:55
+# 可选：追加EAL参数（如vdev）
+# export VMMU_DPDK_EAL_ARGS="--vdev=..."
 ./runtime-dpdk-server
 ```
 
@@ -31,6 +33,8 @@ export VMMU_DPDK_RXQ=0
 export VMMU_DPDK_TXQ=0
 export VMMU_DPDK_ETHER_TYPE=0x88B5
 export VMMU_DPDK_DST_MAC=<SERVER_PORT_MAC>
+# 可选：追加EAL参数（如vdev）
+# export VMMU_DPDK_EAL_ARGS="--vdev=..."
 ./vmmu-api-demo 4096 dpdk
 ```
 
@@ -40,5 +44,6 @@ export VMMU_DPDK_DST_MAC=<SERVER_PORT_MAC>
 ## 常见失败
 - `FAIL: setup_dpdk_port err=-1`
   - 当前环境无可用 DPDK ethdev 端口（需绑定/配置端口）。
+- 无物理端口时可尝试 `VMMU_DPDK_EAL_ARGS` 提供 vdev（具体参数按你的 DPDK 版本/驱动支持）。
 - `FAIL: vmmu_wait err=-110 (timeout)`
   - 服务端未启动、MAC 错误、或二层不通。

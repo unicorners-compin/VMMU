@@ -15,6 +15,8 @@
 
 static volatile sig_atomic_t g_stop = 0;
 
+#define FC_EAL_ARGV_MAX 64
+
 static void on_sigint(int signo)
 {
     (void)signo;
@@ -45,6 +47,46 @@ static int parse_mac_env(const char *name, struct rte_ether_addr *out)
     if (!v || v[0] == '\0' || !out)
         return -1;
     return rte_ether_unformat_addr(v, out);
+}
+
+static int build_eal_argv(char **base,
+                          int base_argc,
+                          const char *extra,
+                          char **out_argv,
+                          int out_max,
+                          char **extra_buf_out)
+{
+    int argc = 0;
+    char *tok;
+    char *save = NULL;
+    char *dup = NULL;
+
+    if (!base || !out_argv || out_max <= 0)
+        return -1;
+    for (int i = 0; i < base_argc && argc < out_max; i++)
+        out_argv[argc++] = base[i];
+    if (!extra || extra[0] == '\0') {
+        if (extra_buf_out)
+            *extra_buf_out = NULL;
+        return argc;
+    }
+    dup = strdup(extra);
+    if (!dup)
+        return -1;
+    tok = strtok_r(dup, " \t", &save);
+    while (tok) {
+        if (argc >= out_max) {
+            free(dup);
+            return -1;
+        }
+        out_argv[argc++] = tok;
+        tok = strtok_r(NULL, " \t", &save);
+    }
+    if (extra_buf_out)
+        *extra_buf_out = dup;
+    else
+        free(dup);
+    return argc;
 }
 
 static int setup_port(uint16_t port_id, uint16_t rxq, uint16_t txq, struct rte_mempool *mp)
@@ -79,6 +121,10 @@ int main(int argc, char **argv)
     char lcore_arg[16];
     char *lcore_env;
     char *eal_argv[] = {"runtime-dpdk-server", "--no-huge", "--no-shconf", "--no-telemetry", "-l", lcore_arg, "-n", "1"};
+    char *eal_argv_buf[FC_EAL_ARGV_MAX];
+    char *eal_extra_dup = NULL;
+    const char *eal_extra = getenv("VMMU_DPDK_EAL_ARGS");
+    int eal_argc = 0;
     uint16_t port = 0;
     uint16_t rxq = 0;
     uint16_t txq = 0;
@@ -111,8 +157,19 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    if (rte_eal_init((int)(sizeof(eal_argv) / sizeof(eal_argv[0])), eal_argv) < 0) {
+    eal_argc = build_eal_argv(eal_argv,
+                              (int)(sizeof(eal_argv) / sizeof(eal_argv[0])),
+                              eal_extra,
+                              eal_argv_buf,
+                              FC_EAL_ARGV_MAX,
+                              &eal_extra_dup);
+    if (eal_argc < 0) {
+        printf("FAIL: invalid VMMU_DPDK_EAL_ARGS\n");
+        return 3;
+    }
+    if (rte_eal_init(eal_argc, eal_argv_buf) < 0) {
         printf("FAIL: rte_eal_init\n");
+        free(eal_extra_dup);
         return 3;
     }
 
@@ -192,5 +249,6 @@ int main(int argc, char **argv)
     rte_eth_dev_stop(port);
     rte_eth_dev_close(port);
     fc_runtime_fini();
+    free(eal_extra_dup);
     return 0;
 }

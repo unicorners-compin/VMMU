@@ -6,6 +6,7 @@
 ## 变更摘要
 1. `vmmu_api_demo` 增加 transport 参数：`mock|dpdk`。
 2. `dpdk` 模式下新增环境变量配置读取（port/queue/mac/ether_type）。
+   - 支持 `VMMU_DPDK_EAL_ARGS` 注入额外 EAL 参数（用于 vdev 等场景）。
 3. demo 内接入 `fc_runtime_dpdk_transport_init(...) + vmmu_open_dpdk(...)`。
 4. `mock` 模式行为保持原样，兼容已有回归流程。
 5. 新增 `runtime-dpdk-server` 作为对端 runtime（纯 DPDK path）。
