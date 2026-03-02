@@ -23,3 +23,4 @@
 - dpdk 模式依赖真实对端 runtime，否则 `wait/load` 可能超时。
 - 当前仍为单实例串行模型，并发优化在后续提交处理。
 - 当前执行环境无可用 DPDK ethdev 端口（`setup_port err=-1`），需在真实 DPDK 环境执行闭环。
+- 已验证容器内 `net_af_packet` vdev 方案可跑通 `transport=dpdk` 闭环。

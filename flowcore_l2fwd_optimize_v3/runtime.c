@@ -59,6 +59,7 @@ typedef struct fc_runtime_session {
 static uint8_t *g_heap;
 static uint64_t g_heap_bytes;
 static uint64_t g_base_offset;
+static int g_heap_from_rte = 0;
 static fc_runtime_block_t g_blocks[FC_RUNTIME_MAX_BLOCKS];
 static uint32_t g_block_num;
 
@@ -789,8 +790,14 @@ int fc_runtime_init(size_t heap_bytes, uint64_t base_offset)
         return -1;
 
     g_heap = rte_zmalloc("fc_runtime_heap", heap_bytes, FC_RUNTIME_ALIGN);
-    if (!g_heap)
-        return -1;
+    if (g_heap) {
+        g_heap_from_rte = 1;
+    } else {
+        g_heap = (uint8_t *)calloc(1, heap_bytes);
+        if (!g_heap)
+            return -1;
+        g_heap_from_rte = 0;
+    }
 
     g_heap_bytes = heap_bytes;
     g_base_offset = base_offset;
@@ -817,11 +824,16 @@ void fc_runtime_fini(void)
             region_release(&g_regions[i]);
     }
 
-    if (g_heap)
-        rte_free(g_heap);
+    if (g_heap) {
+        if (g_heap_from_rte)
+            rte_free(g_heap);
+        else
+            free(g_heap);
+    }
     g_heap = NULL;
     g_heap_bytes = 0;
     g_base_offset = 0;
+    g_heap_from_rte = 0;
     g_block_num = 0;
     memset(g_sessions, 0, sizeof(g_sessions));
 }

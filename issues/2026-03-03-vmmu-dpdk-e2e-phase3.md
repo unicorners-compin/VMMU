@@ -28,11 +28,15 @@
 - `make vmmu-api-demo` 编译通过。
 - `make runtime-dpdk-server` 编译通过。
 - `./vmmu-api-demo 4096 mock` 通过。
-- 当前执行环境 `rte_eth_dev_count_avail()==0`，`dpdk` 模式运行阶段返回 `setup_port err=-1`（无可用端口）。
+- 容器内 `vdev(net_af_packet)` 方案已跑通：
+  - 服务端：`runtime-dpdk-server`（vmmu-rx, `--vdev=net_af_packet0,iface=eth1 --no-pci`）
+  - 客户端：`vmmu-api-demo 4096 dpdk`（vmmu-tx，同样 vdev 参数）
+  - 结果：`PASS: bytes=4096 epoch=1 transport=dpdk`
 
 ## 当前边界
 - `dpdk` 模式需有对端 runtime 处理端，否则会超时。
 - 当前是单实例串行访问假设，尚未做多请求并发分流。
+- 当前 runtime 堆内存在部分 no-huge 容器环境下 `rte_zmalloc` 可能失败，已增加 `calloc` 兜底，保证功能链路可用。
 
 ## 下一步
 1. 增加 DPDK 对端最小 runtime server 运行说明/脚本。

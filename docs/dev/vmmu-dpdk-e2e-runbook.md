@@ -45,5 +45,33 @@ export VMMU_DPDK_DST_MAC=<SERVER_PORT_MAC>
 - `FAIL: setup_dpdk_port err=-1`
   - 当前环境无可用 DPDK ethdev 端口（需绑定/配置端口）。
 - 无物理端口时可尝试 `VMMU_DPDK_EAL_ARGS` 提供 vdev（具体参数按你的 DPDK 版本/驱动支持）。
+
+## 已验证的容器内 vdev 方案（docker+ovs 场景）
+当容器里只有 `eth1`（veth）且无 PCI 直通时，可用：
+
+服务端（vmmu-rx）：
+```bash
+VMMU_DPDK_PORT=0 \
+VMMU_DPDK_RXQ=0 \
+VMMU_DPDK_TXQ=0 \
+VMMU_DPDK_ETHER_TYPE=0x88B5 \
+VMMU_DPDK_DST_MAC=<RX_ETH1_MAC> \
+VMMU_DPDK_EAL_ARGS='--vdev=net_af_packet0,iface=eth1 --no-pci' \
+./runtime-dpdk-server
+```
+
+客户端（vmmu-tx）：
+```bash
+VMMU_DPDK_PORT=0 \
+VMMU_DPDK_RXQ=0 \
+VMMU_DPDK_TXQ=0 \
+VMMU_DPDK_ETHER_TYPE=0x88B5 \
+VMMU_DPDK_DST_MAC=<RX_ETH1_MAC> \
+VMMU_DPDK_EAL_ARGS='--vdev=net_af_packet0,iface=eth1 --no-pci' \
+./vmmu-api-demo 4096 dpdk
+```
+
+预期：
+- 客户端输出 `PASS: ... transport=dpdk`。
 - `FAIL: vmmu_wait err=-110 (timeout)`
   - 服务端未启动、MAC 错误、或二层不通。
