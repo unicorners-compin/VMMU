@@ -18,10 +18,16 @@
    - DPDK 端口初始化（queue setup / dev start）
    - `fc_runtime_dpdk_transport_init(...)`
    - `vmmu_open_dpdk(...)`
+4. 新增对端程序：
+   - `runtime-dpdk-server`（纯 DPDK `rx/tx burst + fc_runtime_handle`）
+5. 新增运行手册：
+   - `docs/dev/vmmu-dpdk-e2e-runbook.md`
 
 ## 验证
 - `make vmmu-api-demo` 编译通过。
+- `make runtime-dpdk-server` 编译通过。
 - `./vmmu-api-demo 4096 mock` 通过。
+- 当前执行环境 `rte_eth_dev_count_avail()==0`，`dpdk` 模式运行阶段返回 `setup_port err=-1`（无可用端口）。
 
 ## 当前边界
 - `dpdk` 模式需有对端 runtime 处理端，否则会超时。

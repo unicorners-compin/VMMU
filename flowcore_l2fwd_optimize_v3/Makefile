@@ -6,6 +6,8 @@ CC = gcc
 APP = l2fwd-plugin-host
 # vmmu api demo
 DEMO = vmmu-api-demo
+# dpdk runtime server
+DPDK_SERVER = runtime-dpdk-server
 # 插件名称
 PLUGIN = libnv12_patcher.so
 
@@ -14,6 +16,7 @@ APP_OBJS = build/main.o build/srv6.o build/flowscore_proto.o build/runtime.o bui
 # 插件的源文件更新为 .c 文件
 PLUGIN_OBJS = build/nv12_gray_patch.o
 DEMO_OBJS = build/vmmu_api_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
+DPDK_SERVER_OBJS = build/runtime_dpdk_server.o build/runtime.o
 
 # DPDK 的编译和链接标志 (通过 pkg-config 获取)
 DPDK_CFLAGS = $(shell pkg-config --cflags libdpdk)
@@ -34,6 +37,10 @@ all: $(APP) $(PLUGIN)
 
 $(DEMO): $(DEMO_OBJS)
 	@echo "Linking demo: $@"
+	$(CC) $^ -o $@ $(LDFLAGS)
+
+$(DPDK_SERVER): $(DPDK_SERVER_OBJS)
+	@echo "Linking dpdk server: $@"
 	$(CC) $^ -o $@ $(LDFLAGS)
 
 # --- 编译和链接插件 (.so) ---
@@ -91,6 +98,10 @@ build/vmmu_api_demo.o: vmmu_api_demo.c vmmu_api.h runtime_client.h runtime.h | b
 	@echo "Compiling C: $<"
 	$(CC) $(CFLAGS) -c $< -o $@
 
+build/runtime_dpdk_server.o: runtime_dpdk_server.c runtime.h runtime_dpdk_transport.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
 # --- 辅助规则 ---
 # 创建 build 目录
 build:
@@ -99,7 +110,7 @@ build:
 # 清理生成的文件
 clean:
 	@echo "Cleaning project..."
-	rm -f $(APP) $(DEMO) $(PLUGIN) build/*.o
+	rm -f $(APP) $(DEMO) $(DPDK_SERVER) $(PLUGIN) build/*.o
 
 # 防止文件名与规则名冲突
 .PHONY: all clean build

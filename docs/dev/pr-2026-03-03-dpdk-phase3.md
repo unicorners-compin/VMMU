@@ -8,6 +8,8 @@
 2. `dpdk` 模式下新增环境变量配置读取（port/queue/mac/ether_type）。
 3. demo 内接入 `fc_runtime_dpdk_transport_init(...) + vmmu_open_dpdk(...)`。
 4. `mock` 模式行为保持原样，兼容已有回归流程。
+5. 新增 `runtime-dpdk-server` 作为对端 runtime（纯 DPDK path）。
+6. 新增 DPDK E2E 运行手册。
 
 ## 运行方式
 - mock:
@@ -19,3 +21,4 @@
 ## 风险与说明
 - dpdk 模式依赖真实对端 runtime，否则 `wait/load` 可能超时。
 - 当前仍为单实例串行模型，并发优化在后续提交处理。
+- 当前执行环境无可用 DPDK ethdev 端口（`setup_port err=-1`），需在真实 DPDK 环境执行闭环。
