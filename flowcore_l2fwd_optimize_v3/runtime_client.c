@@ -119,6 +119,13 @@ static int runtime_exchange_retry(struct fc_runtime_client *c,
     return err;
 }
 
+static int runtime_is_idempotent_replay_ok(uint8_t opcode, int err)
+{
+    if (err != FC_RUNTIME_EREPLAY)
+        return 0;
+    return opcode == FC_RUNTIME_OP_WRITE || opcode == FC_RUNTIME_OP_FREE;
+}
+
 static int send_write_chunk(struct fc_runtime_client *c,
                             const struct fc_runtime_remote_mem *mem,
                             const uint8_t *src,
@@ -178,6 +185,8 @@ static int send_write_chunk(struct fc_runtime_client *c,
 
     if (need_ack) {
         err = runtime_exchange_retry(c, &req, chunk, resp_h, resp_payload, 1, FC_RUNTIME_RTO_MAX_RETRY);
+        if (runtime_is_idempotent_replay_ok(opcode, err))
+            return FC_RUNTIME_OK;
     } else {
         err = runtime_exchange(c, &req, chunk, NULL, NULL, 0);
     }
@@ -590,6 +599,8 @@ int fc_runtime_client_remote_free(struct fc_runtime_client *c,
     req.generation = mem->generation;
 
     err = runtime_exchange_retry(c, &req, NULL, &resp, NULL, 1, FC_RUNTIME_RTO_MAX_RETRY);
+    if (runtime_is_idempotent_replay_ok(FC_RUNTIME_OP_FREE, err))
+        return FC_RUNTIME_OK;
     if (err != FC_RUNTIME_OK)
         return err;
     return FC_RUNTIME_OK;
