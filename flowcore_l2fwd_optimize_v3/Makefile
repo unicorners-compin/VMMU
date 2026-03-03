@@ -6,6 +6,8 @@ CC = gcc
 APP = l2fwd-plugin-host
 # vmmu api demo
 DEMO = vmmu-api-demo
+# multi uav coordination demo
+MSMP_DEMO = msmp-multi-uav-demo
 # dpdk runtime server
 DPDK_SERVER = runtime-dpdk-server
 # 插件名称
@@ -16,6 +18,7 @@ APP_OBJS = build/main.o build/srv6.o build/flowscore_proto.o build/runtime.o bui
 # 插件的源文件更新为 .c 文件
 PLUGIN_OBJS = build/nv12_gray_patch.o
 DEMO_OBJS = build/vmmu_api_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
+MSMP_DEMO_OBJS = build/msmp_multi_uav_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 DPDK_SERVER_OBJS = build/runtime_dpdk_server.o build/runtime.o
 
 # DPDK 的编译和链接标志 (通过 pkg-config 获取)
@@ -37,6 +40,10 @@ all: $(APP) $(PLUGIN)
 
 $(DEMO): $(DEMO_OBJS)
 	@echo "Linking demo: $@"
+	$(CC) $^ -o $@ $(LDFLAGS)
+
+$(MSMP_DEMO): $(MSMP_DEMO_OBJS)
+	@echo "Linking multi-uav demo: $@"
 	$(CC) $^ -o $@ $(LDFLAGS)
 
 $(DPDK_SERVER): $(DPDK_SERVER_OBJS)
@@ -95,6 +102,10 @@ build/vmmu_api.o: vmmu_api.c vmmu_api.h runtime_client.h runtime.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/vmmu_api_demo.o: vmmu_api_demo.c vmmu_api.h runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/msmp_multi_uav_demo.o: msmp_multi_uav_demo.c vmmu_api.h runtime_client.h runtime.h | build
 	@echo "Compiling C: $<"
 	$(CC) $(CFLAGS) -c $< -o $@
 
