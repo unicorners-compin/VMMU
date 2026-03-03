@@ -106,22 +106,42 @@ static int runtime_exchange_retry(struct fc_runtime_client *c,
 {
     uint32_t i;
     int err = FC_RUNTIME_ENOTFOUND;
+    uint32_t expected = 0;
+
+    if (!c || !req_h)
+        return FC_RUNTIME_EINVAL;
+    if (!__atomic_compare_exchange_n(&c->pending_active, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        c->stat_pending_busy++;
+        return FC_RUNTIME_EUNSUPPORTED;
+    }
+    c->pending_req_id = req_h->req_id;
+    c->pending_opcode = req_h->opcode;
 
     for (i = 0; i <= max_retry; i++) {
         err = runtime_exchange(c, req_h, req_data, resp_h, resp_data, expect_resp);
         if (err >= 0)
-            return err;
-        if (i < max_retry && c)
+            break;
+        if (err == FC_RUNTIME_EIO_MISMATCH)
+            c->stat_mismatch_err++;
+        else if (err == FC_RUNTIME_EIO_RX)
+            c->stat_rx_err++;
+        if (i < max_retry)
             c->stat_retry++;
     }
-    if (c)
+
+    if (err < 0)
         c->stat_timeout_err++;
+
+    c->pending_req_id = 0;
+    c->pending_opcode = 0;
+    __atomic_store_n(&c->pending_active, 0, __ATOMIC_RELEASE);
     return err;
 }
 
 static int runtime_is_idempotent_replay_ok(uint8_t opcode, int err)
 {
-    if (err != FC_RUNTIME_EREPLAY)
+    if (err != FC_RUNTIME_EREPLAY && err != FC_RUNTIME_ELATE_REPLAY)
         return 0;
     return opcode == FC_RUNTIME_OP_WRITE || opcode == FC_RUNTIME_OP_FREE;
 }
@@ -714,4 +734,7 @@ void fc_runtime_client_get_stats(const struct fc_runtime_client *c,
     out->retx_fast = c->stat_retx_fast;
     out->retx_recover = c->stat_retx_recover;
     out->recover_round = c->stat_recover_round;
+    out->mismatch_err = c->stat_mismatch_err;
+    out->rx_err = c->stat_rx_err;
+    out->pending_busy = c->stat_pending_busy;
 }

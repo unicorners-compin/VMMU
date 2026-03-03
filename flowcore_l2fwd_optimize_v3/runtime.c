@@ -352,7 +352,7 @@ static int session_accept_req(fc_runtime_session_t *s, uint8_t opcode, uint32_t 
     back = s->max_req_id - req_id;
     if (back >= FC_RUNTIME_REQ_WINDOW) {
         replay_record(s, opcode, 1);
-        return FC_RUNTIME_EREPLAY;
+        return FC_RUNTIME_ELATE_REPLAY;
     }
     if (req_bitmap_test(s->bitmap, back)) {
         replay_record(s, opcode, 0);
@@ -626,15 +626,31 @@ static int region_alloc(const uint8_t peer_ip[16], uint64_t vaddr, uint64_t size
     return FC_RUNTIME_ENOMEM;
 }
 
-static fc_runtime_region_t *region_find(uint32_t region_id, uint16_t generation)
+static int region_find_checked(uint32_t region_id, uint16_t generation, fc_runtime_region_t **out)
 {
     uint32_t i;
+    fc_runtime_region_t *id_match = NULL;
+
+    if (!out)
+        return FC_RUNTIME_EINVAL;
+    *out = NULL;
+
     for (i = 0; i < FC_RUNTIME_MAX_REGIONS; i++) {
         fc_runtime_region_t *r = &g_regions[i];
-        if (r->used && r->region_id == region_id && r->generation == generation)
-            return r;
+        if (!r->used || r->region_id != region_id)
+            continue;
+        id_match = r;
+        break;
     }
-    return NULL;
+    if (!id_match)
+        return FC_RUNTIME_ENOTFOUND;
+    if (id_match->generation == generation) {
+        *out = id_match;
+        return FC_RUNTIME_OK;
+    }
+    if (generation < id_match->generation)
+        return FC_RUNTIME_ELATE_REPLAY;
+    return FC_RUNTIME_EINVAL;
 }
 
 static void region_release(fc_runtime_region_t *r)
@@ -982,9 +998,8 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
 
     case FC_RUNTIME_OP_WRITE:
     case FC_RUNTIME_OP_WRITE_UNRELIABLE:
-        r = region_find(h.region_id, h.generation);
-        if (!r) {
-            h.status = FC_RUNTIME_ENOTFOUND;
+        h.status = region_find_checked(h.region_id, h.generation, &r);
+        if (h.status != FC_RUNTIME_OK) {
             send_ack = (h.opcode == FC_RUNTIME_OP_WRITE) ? 1 : 0;
             break;
         }
@@ -1083,9 +1098,8 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
         break;
 
     case FC_RUNTIME_OP_READ:
-        r = region_find(h.region_id, h.generation);
-        if (!r) {
-            h.status = FC_RUNTIME_ENOTFOUND;
+        h.status = region_find_checked(h.region_id, h.generation, &r);
+        if (h.status != FC_RUNTIME_OK) {
             send_ack = 1;
             break;
         }
@@ -1121,9 +1135,8 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
     case FC_RUNTIME_OP_COMMIT: {
         uint16_t contiguous;
         uint16_t highest;
-        r = region_find(h.region_id, h.generation);
-        if (!r) {
-            h.status = FC_RUNTIME_ENOTFOUND;
+        h.status = region_find_checked(h.region_id, h.generation, &r);
+        if (h.status != FC_RUNTIME_OK) {
             send_ack = 1;
             break;
         }
@@ -1153,9 +1166,8 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
     case FC_RUNTIME_OP_QUERY: {
         uint16_t contiguous;
         uint16_t highest;
-        r = region_find(h.region_id, h.generation);
-        if (!r) {
-            h.status = FC_RUNTIME_ENOTFOUND;
+        h.status = region_find_checked(h.region_id, h.generation, &r);
+        if (h.status != FC_RUNTIME_OK) {
             send_ack = 1;
             break;
         }
@@ -1177,9 +1189,8 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
     }
 
     case FC_RUNTIME_OP_FREE:
-        r = region_find(h.region_id, h.generation);
-        if (!r) {
-            h.status = FC_RUNTIME_ENOTFOUND;
+        h.status = region_find_checked(h.region_id, h.generation, &r);
+        if (h.status != FC_RUNTIME_OK) {
             send_ack = 1;
             break;
         }
@@ -1222,9 +1233,11 @@ int fc_runtime_ctrl_commit(uint32_t region_id, uint16_t generation, uint16_t end
     if (!out)
         return FC_RUNTIME_EINVAL;
     memset(out, 0, sizeof(*out));
-    r = region_find(region_id, generation);
-    if (!r)
-        return FC_RUNTIME_ENOTFOUND;
+    {
+        int find_status = region_find_checked(region_id, generation, &r);
+        if (find_status != FC_RUNTIME_OK)
+            return find_status;
+    }
 
     contiguous = region_cumulative_ack(r);
     if (end_chunk >= r->total_chunks || end_chunk + 1u > contiguous)
@@ -1250,9 +1263,11 @@ int fc_runtime_ctrl_query(uint32_t region_id, uint16_t generation,
     if (!out)
         return FC_RUNTIME_EINVAL;
     memset(out, 0, sizeof(*out));
-    r = region_find(region_id, generation);
-    if (!r)
-        return FC_RUNTIME_ENOTFOUND;
+    {
+        int find_status = region_find_checked(region_id, generation, &r);
+        if (find_status != FC_RUNTIME_OK)
+            return find_status;
+    }
 
     contiguous = region_cumulative_ack(r);
     out->contiguous_chunks = contiguous;

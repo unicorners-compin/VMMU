@@ -1255,9 +1255,11 @@ after_rounds:
     fc_runtime_client_get_stats(&c, &st);
     retx_total = st.retx_fast + st.retx_recover;
     printf("runtime stats: retry=%" PRIu64 " timeout_err=%" PRIu64
+           " mismatch_err=%" PRIu64 " rx_err=%" PRIu64 " pending_busy=%" PRIu64
            " retx_fast=%" PRIu64 " retx_recover=%" PRIu64
            " recover_round=%" PRIu64 " retx_ratio=%.4f\n",
-           st.retry, st.timeout_err, st.retx_fast, st.retx_recover, st.recover_round,
+           st.retry, st.timeout_err, st.mismatch_err, st.rx_err, st.pending_busy,
+           st.retx_fast, st.retx_recover, st.recover_round,
            total_payload_pkts ? (double)retx_total / (double)total_payload_pkts : 0.0);
     if (commit_query)
         printf("commit/query soft-fail rounds: %" PRIu64 "\n", commit_soft_fail);

@@ -30,6 +30,12 @@ struct fc_runtime_client {
     uint64_t stat_retx_fast;
     uint64_t stat_retx_recover;
     uint64_t stat_recover_round;
+    uint64_t stat_mismatch_err;
+    uint64_t stat_rx_err;
+    uint64_t stat_pending_busy;
+    uint32_t pending_active;
+    uint32_t pending_req_id;
+    uint8_t pending_opcode;
 };
 
 struct fc_runtime_client_stats {
@@ -38,6 +44,9 @@ struct fc_runtime_client_stats {
     uint64_t retx_fast;
     uint64_t retx_recover;
     uint64_t recover_round;
+    uint64_t mismatch_err;
+    uint64_t rx_err;
+    uint64_t pending_busy;
 };
 
 struct fc_runtime_remote_mem {
