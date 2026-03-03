@@ -4,13 +4,28 @@ CC = gcc
 # --- 变量定义 ---
 # 主程序名称
 APP = l2fwd-plugin-host
+# vmmu api demo
+DEMO = vmmu-api-demo
+# multi uav coordination demo
+MSMP_DEMO = msmp-multi-uav-demo
+# cloud direct vmmu control demo
+CLOUD_DIRECT_DEMO = cloud-direct-vmmu-demo
+# cloud-edge mavlink simulation demo
+CLOUD_EDGE_MAVSIM_DEMO = cloud-edge-mavsim-demo
+# dpdk runtime server
+DPDK_SERVER = runtime-dpdk-server
 # 插件名称
 PLUGIN = libnv12_patcher.so
 
 # 主程序的所有 .c 源文件对应的 .o 文件
-APP_OBJS = build/main.o build/srv6.o build/flowscore_proto.o build/runtime.o build/runtime_client.o
+APP_OBJS = build/main.o build/srv6.o build/flowscore_proto.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 # 插件的源文件更新为 .c 文件
 PLUGIN_OBJS = build/nv12_gray_patch.o
+DEMO_OBJS = build/vmmu_api_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
+MSMP_DEMO_OBJS = build/msmp_multi_uav_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
+CLOUD_DIRECT_DEMO_OBJS = build/cloud_direct_vmmu_control_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
+CLOUD_EDGE_MAVSIM_DEMO_OBJS = build/cloud_edge_mavsim_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
+DPDK_SERVER_OBJS = build/runtime_dpdk_server.o build/runtime.o
 
 # DPDK 的编译和链接标志 (通过 pkg-config 获取)
 DPDK_CFLAGS = $(shell pkg-config --cflags libdpdk)
@@ -28,6 +43,26 @@ LDFLAGS += $(DPDK_LDFLAGS) -ldl
 
 # 默认目标：编译所有东西
 all: $(APP) $(PLUGIN)
+
+$(DEMO): $(DEMO_OBJS)
+	@echo "Linking demo: $@"
+	$(CC) $^ -o $@ $(LDFLAGS)
+
+$(MSMP_DEMO): $(MSMP_DEMO_OBJS)
+	@echo "Linking multi-uav demo: $@"
+	$(CC) $^ -o $@ $(LDFLAGS)
+
+$(CLOUD_DIRECT_DEMO): $(CLOUD_DIRECT_DEMO_OBJS)
+	@echo "Linking cloud direct demo: $@"
+	$(CC) $^ -o $@ $(LDFLAGS)
+
+$(CLOUD_EDGE_MAVSIM_DEMO): $(CLOUD_EDGE_MAVSIM_DEMO_OBJS)
+	@echo "Linking cloud-edge mavsim demo: $@"
+	$(CC) $^ -o $@ $(LDFLAGS)
+
+$(DPDK_SERVER): $(DPDK_SERVER_OBJS)
+	@echo "Linking dpdk server: $@"
+	$(CC) $^ -o $@ $(LDFLAGS)
 
 # --- 编译和链接插件 (.so) ---
 # 链接插件：依赖于它的 .o 文件
@@ -68,6 +103,38 @@ build/runtime_client.o: runtime_client.c runtime_client.h runtime.h | build
 	@echo "Compiling C: $<"
 	$(CC) $(CFLAGS) -c $< -o $@
 
+build/runtime_client_dpdk.o: runtime_client_dpdk.c runtime_client.h runtime_dpdk_transport.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/runtime_dpdk_transport.o: runtime_dpdk_transport.c runtime_dpdk_transport.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/vmmu_api.o: vmmu_api.c vmmu_api.h runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/vmmu_api_demo.o: vmmu_api_demo.c vmmu_api.h runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/msmp_multi_uav_demo.o: msmp_multi_uav_demo.c vmmu_api.h runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/cloud_direct_vmmu_control_demo.o: cloud_direct_vmmu_control_demo.c vmmu_api.h runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/cloud_edge_mavsim_demo.o: cloud_edge_mavsim_demo.c vmmu_api.h runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/runtime_dpdk_server.o: runtime_dpdk_server.c runtime.h runtime_dpdk_transport.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
 # --- 辅助规则 ---
 # 创建 build 目录
 build:
@@ -76,7 +143,7 @@ build:
 # 清理生成的文件
 clean:
 	@echo "Cleaning project..."
-	rm -f $(APP) $(PLUGIN) build/*.o
+	rm -f $(APP) $(DEMO) $(DPDK_SERVER) $(PLUGIN) build/*.o
 
 # 防止文件名与规则名冲突
 .PHONY: all clean build

@@ -1,5 +1,13 @@
 # 开发任务路线图（Issue Roadmap）
 
+## 当前激活 Issue
+- 2026-03-03：`VMMU 纯 DPDK 内存直写改造（Phase-1）`
+  - 见：`issues/2026-03-03-vmmu-dpdk-direct-write-phase1.md`
+- 2026-03-03：`VMMU DPDK 传输后端接入（Phase-2）`
+  - 见：`issues/2026-03-03-vmmu-dpdk-transport-phase2.md`
+- 2026-03-03：`VMMU DPDK 端到端入口打通（Phase-3）`
+  - 见：`issues/2026-03-03-vmmu-dpdk-e2e-phase3.md`
+
 ## Epic A：协议与运行时基础
 - A1：冻结 v1 控制头（64B）字段与兼容策略。
 - A2：定义会话模型（session_id、req_id、有序性、重放窗口）。
