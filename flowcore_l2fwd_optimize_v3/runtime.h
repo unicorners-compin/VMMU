@@ -40,6 +40,7 @@ enum fc_runtime_opcode {
     FC_RUNTIME_OP_COMMIT = 6,
     FC_RUNTIME_OP_QUERY = 7,
 };
+#define FC_RUNTIME_OP_MAX FC_RUNTIME_OP_QUERY
 
 enum fc_runtime_flag {
     FC_RUNTIME_F_ACK = 1u << 0,
@@ -114,9 +115,21 @@ struct fc_runtime_ctrl_result {
     struct fc_runtime_sack_block missing[FC_RUNTIME_CTRL_MAX_MISSING_BLOCKS];
 };
 
+struct fc_runtime_stats {
+    uint64_t req_total;
+    uint64_t replay_total;
+    uint64_t replay_by_opcode[FC_RUNTIME_OP_MAX + 1];
+    uint64_t session_used;
+    uint64_t session_with_replay;
+    uint16_t max_replay_session_id;
+    uint64_t max_replay_session_count;
+};
+
 int fc_runtime_ctrl_commit(uint32_t region_id, uint16_t generation, uint16_t end_chunk,
                            struct fc_runtime_ctrl_result *out);
 int fc_runtime_ctrl_query(uint32_t region_id, uint16_t generation,
                           struct fc_runtime_ctrl_result *out);
+void fc_runtime_get_stats(struct fc_runtime_stats *out);
+void fc_runtime_reset_stats(void);
 
 #endif

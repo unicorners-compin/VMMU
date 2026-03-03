@@ -54,6 +54,7 @@ typedef struct fc_runtime_session {
     uint16_t reserved;
     uint32_t max_req_id;
     uint64_t bitmap[FC_RUNTIME_REQ_BITMAP_U64];
+    uint64_t replay_total;
 } fc_runtime_session_t;
 
 static uint8_t *g_heap;
@@ -70,6 +71,9 @@ static fc_runtime_session_t g_sessions[FC_RUNTIME_MAX_SESSIONS];
 static int g_runtime_env_inited = 0;
 static int g_skip_bitmap_track = 0;
 static int g_skip_shadow_bitmap = 0;
+static uint64_t g_req_total = 0;
+static uint64_t g_replay_total = 0;
+static uint64_t g_replay_by_opcode[FC_RUNTIME_OP_MAX + 1];
 
 static uint64_t align_up_u64(uint64_t v, uint64_t align)
 {
@@ -307,7 +311,16 @@ static fc_runtime_session_t *session_get_or_create(const uint8_t peer_ip[16], ui
     return free_slot;
 }
 
-static int session_accept_req(fc_runtime_session_t *s, uint32_t req_id)
+static void replay_record(fc_runtime_session_t *s, uint8_t opcode)
+{
+    g_replay_total++;
+    if (opcode <= FC_RUNTIME_OP_MAX)
+        g_replay_by_opcode[opcode]++;
+    if (s)
+        s->replay_total++;
+}
+
+static int session_accept_req(fc_runtime_session_t *s, uint8_t opcode, uint32_t req_id)
 {
     uint32_t delta;
     uint32_t back;
@@ -330,10 +343,14 @@ static int session_accept_req(fc_runtime_session_t *s, uint32_t req_id)
     }
 
     back = s->max_req_id - req_id;
-    if (back >= FC_RUNTIME_REQ_WINDOW)
+    if (back >= FC_RUNTIME_REQ_WINDOW) {
+        replay_record(s, opcode);
         return FC_RUNTIME_EREPLAY;
-    if (req_bitmap_test(s->bitmap, back))
+    }
+    if (req_bitmap_test(s->bitmap, back)) {
+        replay_record(s, opcode);
         return FC_RUNTIME_EREPLAY;
+    }
 
     req_bitmap_mark(s->bitmap, back);
     return FC_RUNTIME_OK;
@@ -812,6 +829,9 @@ int fc_runtime_init(size_t heap_bytes, uint64_t base_offset)
     for (i = 0; i < FC_RUNTIME_MAX_REGIONS; i++)
         g_regions[i].generation = 1;
     memset(g_sessions, 0, sizeof(g_sessions));
+    g_req_total = 0;
+    g_replay_total = 0;
+    memset(g_replay_by_opcode, 0, sizeof(g_replay_by_opcode));
 
     return 0;
 }
@@ -836,6 +856,9 @@ void fc_runtime_fini(void)
     g_heap_from_rte = 0;
     g_block_num = 0;
     memset(g_sessions, 0, sizeof(g_sessions));
+    g_req_total = 0;
+    g_replay_total = 0;
+    memset(g_replay_by_opcode, 0, sizeof(g_replay_by_opcode));
 }
 
 bool fc_runtime_is_packet(const uint8_t *payload, uint16_t payload_len)
@@ -882,13 +905,14 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
 
     {
         fc_runtime_session_t *sess = session_get_or_create(h.peer_ip, h.session_id);
+        g_req_total++;
         if (!sess) {
             h.status = FC_RUNTIME_ENOSPACE;
             h.flags |= FC_RUNTIME_F_ACK;
             send_ack = 1;
             goto out_reply;
         }
-        h.status = session_accept_req(sess, h.req_id);
+        h.status = session_accept_req(sess, h.opcode, h.req_id);
         if (h.status != FC_RUNTIME_OK) {
             h.flags |= FC_RUNTIME_F_ACK;
             send_ack = 1;
@@ -1227,4 +1251,48 @@ int fc_runtime_ctrl_query(uint32_t region_id, uint16_t generation,
     out->region_size = (uint32_t)r->size;
     out->missing_nr = region_fill_missing_blocks_host(r, out->missing, FC_RUNTIME_CTRL_MAX_MISSING_BLOCKS);
     return FC_RUNTIME_OK;
+}
+
+void fc_runtime_get_stats(struct fc_runtime_stats *out)
+{
+    uint32_t i;
+    uint64_t max_replay = 0;
+    uint16_t max_sid = 0;
+    uint64_t sess_used = 0;
+    uint64_t sess_replay = 0;
+
+    if (!out)
+        return;
+    memset(out, 0, sizeof(*out));
+    out->req_total = g_req_total;
+    out->replay_total = g_replay_total;
+    for (i = 0; i <= FC_RUNTIME_OP_MAX; i++)
+        out->replay_by_opcode[i] = g_replay_by_opcode[i];
+
+    for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++) {
+        const fc_runtime_session_t *s = &g_sessions[i];
+        if (!s->used)
+            continue;
+        sess_used++;
+        if (s->replay_total > 0)
+            sess_replay++;
+        if (s->replay_total > max_replay) {
+            max_replay = s->replay_total;
+            max_sid = s->session_id;
+        }
+    }
+    out->session_used = sess_used;
+    out->session_with_replay = sess_replay;
+    out->max_replay_session_id = max_sid;
+    out->max_replay_session_count = max_replay;
+}
+
+void fc_runtime_reset_stats(void)
+{
+    uint32_t i;
+    g_req_total = 0;
+    g_replay_total = 0;
+    memset(g_replay_by_opcode, 0, sizeof(g_replay_by_opcode));
+    for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++)
+        g_sessions[i].replay_total = 0;
 }

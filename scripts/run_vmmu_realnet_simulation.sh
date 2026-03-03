@@ -119,8 +119,8 @@ run_case() {
   local profile="$1"
   local mode="$2"
   local idx="$3"
-  local udp_port=$((BASE_UDP_PORT + idx))
-  local tcp_port=$((BASE_TCP_PORT + idx))
+  local udp_port=$((BASE_UDP_PORT + RUN_NONCE * 10 + idx))
+  local tcp_port=$((BASE_TCP_PORT + RUN_NONCE * 10 + idx))
   local slog="/tmp/vmmu_server_${profile}_${mode}_${udp_port}.log"
   local log="/tmp/vmmu_bench_${profile}_${mode}_${udp_port}.log"
   local cmd=""
@@ -129,6 +129,11 @@ run_case() {
   local sum_soft=0
   local sum_repair=0
   local sum_fail=0
+  local sum_replay_total=0
+  local sum_replay_write=0
+  local sum_replay_free=0
+  local sum_replay_max_sid=0
+  local sum_replay_max_count=0
   local ok_runs=0
   local fail_reason="ok"
 
@@ -138,7 +143,7 @@ run_case() {
   for r in $(seq 1 "${RUNS_PER_CASE}"); do
     cleanup_residual
     "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc \
-      "pkill -x runtime_udp_server || true; nohup env BENCH_LCORE=1 /tmp/runtime_udp_server 0.0.0.0 ${udp_port} ${tcp_port} >${slog}.${r} 2>&1 &"
+      "pkill -x runtime_udp_server || true; nohup env BENCH_LCORE=1 stdbuf -oL -eL /tmp/runtime_udp_server 0.0.0.0 ${udp_port} ${tcp_port} >${slog}.${r} 2>&1 &"
     sleep 1
 
     case "${mode}" in
@@ -161,18 +166,25 @@ run_case() {
     run_with_timeout "${CASE_TIMEOUT_SEC}" "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc "${cmd}; echo RC=\$?" | tee "${log}.${r}" >/dev/null
     local run_rc=$?
     set -e
+    "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc "cat ${slog}.${r} 2>/dev/null" > "${slog}.${r}" || true
     if [[ "${run_rc}" -ne 0 ]]; then
       fail_reason="timeout_or_exec_error"
       continue
     fi
 
     local rc thr retry soft repair fail
+    local replay_total replay_write replay_free replay_max_sid replay_max_count
     rc="$(extract_metric '^RC=' "${log}.${r}" | cut -d= -f2)"
     thr="$(extract_metric '^payload throughput:' "${log}.${r}" | sed -E 's/^payload throughput: ([0-9.]+) Gbps.*/\1/')"
     retry="$(extract_metric '^runtime stats:' "${log}.${r}" | sed -E 's/.*retry=([0-9]+).*/\1/')"
     soft="$(extract_metric '^commit/query soft-fail rounds:' "${log}.${r}" | awk '{print $4}' || true)"
     repair="$(extract_metric '^repair chunks:' "${log}.${r}" | awk '{print $3}' || true)"
     fail="$(extract_metric '^repair rounds:' "${log}.${r}" | awk '{print $5}' || true)"
+    replay_total="$(extract_metric '^runtime replay stats:' "${slog}.${r}" | sed -E 's/.*replay_total=([0-9]+).*/\1/' || true)"
+    replay_write="$(extract_metric '^runtime replay stats:' "${slog}.${r}" | sed -E 's/.*replay_write=([0-9]+).*/\1/' || true)"
+    replay_free="$(extract_metric '^runtime replay stats:' "${slog}.${r}" | sed -E 's/.*replay_free=([0-9]+).*/\1/' || true)"
+    replay_max_sid="$(extract_metric '^runtime replay stats:' "${slog}.${r}" | sed -E 's/.*max_replay_sid=([0-9]+).*/\1/' || true)"
+    replay_max_count="$(extract_metric '^runtime replay stats:' "${slog}.${r}" | sed -E 's/.*max_replay_count=([0-9]+).*/\1/' || true)"
     if [[ "${rc:-1}" != "0" ]]; then
       fail_reason="runtime_rc_${rc:-1}"
       continue
@@ -182,20 +194,31 @@ run_case() {
     sum_soft=$((sum_soft + ${soft:-0}))
     sum_repair=$((sum_repair + ${repair:-0}))
     sum_fail=$((sum_fail + ${fail:-0}))
+    sum_replay_total=$((sum_replay_total + ${replay_total:-0}))
+    sum_replay_write=$((sum_replay_write + ${replay_write:-0}))
+    sum_replay_free=$((sum_replay_free + ${replay_free:-0}))
+    sum_replay_max_sid=$((sum_replay_max_sid + ${replay_max_sid:-0}))
+    sum_replay_max_count=$((sum_replay_max_count + ${replay_max_count:-0}))
     ok_runs=$((ok_runs + 1))
   done
 
   if [[ "${ok_runs}" -eq 0 ]]; then
-    echo "${profile}|${mode}|1|0|0|0|0|0|0/${RUNS_PER_CASE}|${fail_reason}"
+    echo "${profile}|${mode}|1|0|0|0|0|0|0|0|0|0|0/${RUNS_PER_CASE}|${fail_reason}"
     return 0
   fi
   local avg_thr avg_retry avg_soft avg_repair avg_fail
+  local avg_replay_total avg_replay_write avg_replay_free avg_replay_max_sid avg_replay_max_count
   avg_thr=$(awk -v s="${sum_thr}" -v n="${ok_runs}" 'BEGIN{printf "%.3f", s/n}')
   avg_retry=$((sum_retry / ok_runs))
   avg_soft=$((sum_soft / ok_runs))
   avg_repair=$((sum_repair / ok_runs))
   avg_fail=$((sum_fail / ok_runs))
-  echo "${profile}|${mode}|0|${avg_thr}|${avg_retry}|${avg_soft}|${avg_repair}|${avg_fail}|${ok_runs}/${RUNS_PER_CASE}|${fail_reason}"
+  avg_replay_total=$((sum_replay_total / ok_runs))
+  avg_replay_write=$((sum_replay_write / ok_runs))
+  avg_replay_free=$((sum_replay_free / ok_runs))
+  avg_replay_max_sid=$((sum_replay_max_sid / ok_runs))
+  avg_replay_max_count=$((sum_replay_max_count / ok_runs))
+  echo "${profile}|${mode}|0|${avg_thr}|${avg_retry}|${avg_soft}|${avg_repair}|${avg_fail}|${avg_replay_total}|${avg_replay_write}|${avg_replay_free}|${avg_replay_max_sid}|${avg_replay_max_count}|${ok_runs}/${RUNS_PER_CASE}|${fail_reason}"
 }
 
 run_transport_compare() {
@@ -311,8 +334,8 @@ echo "[4/4] write report"
   echo "- enable_fastproto: ${ENABLE_FASTPROTO}"
   echo "- enable_quic: ${ENABLE_QUIC}"
   echo
-  echo "| profile | mode | rc | throughput_gbps | retry | soft_fail_rounds | repair_chunks | fail_rounds | ok_runs | fail_reason |"
-  echo "|---|---|---:|---:|---:|---:|---:|---:|---:|---|"
+  echo "| profile | mode | rc | throughput_gbps | retry | soft_fail_rounds | repair_chunks | fail_rounds | replay_total | replay_write | replay_free | replay_max_sid | replay_max_count | ok_runs | fail_reason |"
+  echo "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
   for r in "${rows[@]}"; do
     echo "| ${r//|/ | } |"
   done

@@ -33,6 +33,29 @@ static double now_sec(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+static void print_runtime_stats_line(void)
+{
+    struct fc_runtime_stats st;
+    fc_runtime_get_stats(&st);
+    printf("runtime replay stats: req_total=%" PRIu64
+           " replay_total=%" PRIu64
+           " replay_write=%" PRIu64
+           " replay_free=%" PRIu64
+           " replay_commit=%" PRIu64
+           " replay_query=%" PRIu64
+           " sessions_used=%" PRIu64
+           " sessions_with_replay=%" PRIu64
+           " max_replay_sid=%u"
+           " max_replay_count=%" PRIu64 "\n",
+           st.req_total, st.replay_total,
+           st.replay_by_opcode[FC_RUNTIME_OP_WRITE],
+           st.replay_by_opcode[FC_RUNTIME_OP_FREE],
+           st.replay_by_opcode[FC_RUNTIME_OP_COMMIT],
+           st.replay_by_opcode[FC_RUNTIME_OP_QUERY],
+           st.session_used, st.session_with_replay,
+           st.max_replay_session_id, st.max_replay_session_count);
+}
+
 int main(int argc, char **argv)
 {
     const char *bind_ip = "0.0.0.0";
@@ -51,6 +74,8 @@ int main(int argc, char **argv)
     uint64_t rx_pkts = 0, tx_pkts = 0, rx_bytes = 0, tx_bytes = 0;
     double t0;
     double last;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
 
     if (argc > 1)
         bind_ip = argv[1];
@@ -257,6 +282,7 @@ int main(int argc, char **argv)
                    rx_pkts, tx_pkts,
                    (double)rx_bytes * 8.0 / dt / 1e9,
                    (double)tx_bytes * 8.0 / dt / 1e9);
+            print_runtime_stats_line();
             last = t;
         }
     }
@@ -266,6 +292,7 @@ int main(int argc, char **argv)
         close(ctrl_cli_fd);
     if (ctrl_fd >= 0)
         close(ctrl_fd);
+    print_runtime_stats_line();
     fc_runtime_fini();
     return 0;
 }
