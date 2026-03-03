@@ -39,7 +39,9 @@ static void print_runtime_stats_line(void)
     fc_runtime_get_stats(&st);
     printf("runtime replay stats: req_total=%" PRIu64
            " replay_total=%" PRIu64
+           " replay_late_total=%" PRIu64
            " replay_write=%" PRIu64
+           " replay_late_write=%" PRIu64
            " replay_free=%" PRIu64
            " replay_commit=%" PRIu64
            " replay_query=%" PRIu64
@@ -47,8 +49,9 @@ static void print_runtime_stats_line(void)
            " sessions_with_replay=%" PRIu64
            " max_replay_sid=%u"
            " max_replay_count=%" PRIu64 "\n",
-           st.req_total, st.replay_total,
+           st.req_total, st.replay_total, st.replay_late_total,
            st.replay_by_opcode[FC_RUNTIME_OP_WRITE],
+           st.replay_late_by_opcode[FC_RUNTIME_OP_WRITE],
            st.replay_by_opcode[FC_RUNTIME_OP_FREE],
            st.replay_by_opcode[FC_RUNTIME_OP_COMMIT],
            st.replay_by_opcode[FC_RUNTIME_OP_QUERY],

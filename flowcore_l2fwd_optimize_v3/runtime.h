@@ -119,6 +119,8 @@ struct fc_runtime_stats {
     uint64_t req_total;
     uint64_t replay_total;
     uint64_t replay_by_opcode[FC_RUNTIME_OP_MAX + 1];
+    uint64_t replay_late_total;
+    uint64_t replay_late_by_opcode[FC_RUNTIME_OP_MAX + 1];
     uint64_t session_used;
     uint64_t session_with_replay;
     uint16_t max_replay_session_id;

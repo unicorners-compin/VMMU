@@ -74,6 +74,8 @@ static int g_skip_shadow_bitmap = 0;
 static uint64_t g_req_total = 0;
 static uint64_t g_replay_total = 0;
 static uint64_t g_replay_by_opcode[FC_RUNTIME_OP_MAX + 1];
+static uint64_t g_replay_late_total = 0;
+static uint64_t g_replay_late_by_opcode[FC_RUNTIME_OP_MAX + 1];
 
 static uint64_t align_up_u64(uint64_t v, uint64_t align)
 {
@@ -311,11 +313,16 @@ static fc_runtime_session_t *session_get_or_create(const uint8_t peer_ip[16], ui
     return free_slot;
 }
 
-static void replay_record(fc_runtime_session_t *s, uint8_t opcode)
+static void replay_record(fc_runtime_session_t *s, uint8_t opcode, int late)
 {
     g_replay_total++;
     if (opcode <= FC_RUNTIME_OP_MAX)
         g_replay_by_opcode[opcode]++;
+    if (late) {
+        g_replay_late_total++;
+        if (opcode <= FC_RUNTIME_OP_MAX)
+            g_replay_late_by_opcode[opcode]++;
+    }
     if (s)
         s->replay_total++;
 }
@@ -344,11 +351,11 @@ static int session_accept_req(fc_runtime_session_t *s, uint8_t opcode, uint32_t 
 
     back = s->max_req_id - req_id;
     if (back >= FC_RUNTIME_REQ_WINDOW) {
-        replay_record(s, opcode);
+        replay_record(s, opcode, 1);
         return FC_RUNTIME_EREPLAY;
     }
     if (req_bitmap_test(s->bitmap, back)) {
-        replay_record(s, opcode);
+        replay_record(s, opcode, 0);
         return FC_RUNTIME_EREPLAY;
     }
 
@@ -832,6 +839,8 @@ int fc_runtime_init(size_t heap_bytes, uint64_t base_offset)
     g_req_total = 0;
     g_replay_total = 0;
     memset(g_replay_by_opcode, 0, sizeof(g_replay_by_opcode));
+    g_replay_late_total = 0;
+    memset(g_replay_late_by_opcode, 0, sizeof(g_replay_late_by_opcode));
 
     return 0;
 }
@@ -859,6 +868,8 @@ void fc_runtime_fini(void)
     g_req_total = 0;
     g_replay_total = 0;
     memset(g_replay_by_opcode, 0, sizeof(g_replay_by_opcode));
+    g_replay_late_total = 0;
+    memset(g_replay_late_by_opcode, 0, sizeof(g_replay_late_by_opcode));
 }
 
 bool fc_runtime_is_packet(const uint8_t *payload, uint16_t payload_len)
@@ -1268,6 +1279,9 @@ void fc_runtime_get_stats(struct fc_runtime_stats *out)
     out->replay_total = g_replay_total;
     for (i = 0; i <= FC_RUNTIME_OP_MAX; i++)
         out->replay_by_opcode[i] = g_replay_by_opcode[i];
+    out->replay_late_total = g_replay_late_total;
+    for (i = 0; i <= FC_RUNTIME_OP_MAX; i++)
+        out->replay_late_by_opcode[i] = g_replay_late_by_opcode[i];
 
     for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++) {
         const fc_runtime_session_t *s = &g_sessions[i];
@@ -1293,6 +1307,8 @@ void fc_runtime_reset_stats(void)
     g_req_total = 0;
     g_replay_total = 0;
     memset(g_replay_by_opcode, 0, sizeof(g_replay_by_opcode));
+    g_replay_late_total = 0;
+    memset(g_replay_late_by_opcode, 0, sizeof(g_replay_late_by_opcode));
     for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++)
         g_sessions[i].replay_total = 0;
 }
