@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: vmmu-regression vmmu-up vmmu-down api-contract-v1-gate multi-uav-demo
+.PHONY: vmmu-regression vmmu-up vmmu-down api-contract-v1-gate multi-uav-demo cloud-direct-vmmu-demo
 
 vmmu-regression:
 	@bash scripts/vmmu_regression_gate.sh
@@ -16,3 +16,6 @@ api-contract-v1-gate:
 
 multi-uav-demo:
 	@bash scripts/run_multi_uav_coord_demo.sh
+
+cloud-direct-vmmu-demo:
+	@bash scripts/run_cloud_direct_vmmu_demo.sh
