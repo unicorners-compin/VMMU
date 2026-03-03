@@ -10,6 +10,8 @@ DEMO = vmmu-api-demo
 MSMP_DEMO = msmp-multi-uav-demo
 # cloud direct vmmu control demo
 CLOUD_DIRECT_DEMO = cloud-direct-vmmu-demo
+# cloud-edge mavlink simulation demo
+CLOUD_EDGE_MAVSIM_DEMO = cloud-edge-mavsim-demo
 # dpdk runtime server
 DPDK_SERVER = runtime-dpdk-server
 # 插件名称
@@ -22,6 +24,7 @@ PLUGIN_OBJS = build/nv12_gray_patch.o
 DEMO_OBJS = build/vmmu_api_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 MSMP_DEMO_OBJS = build/msmp_multi_uav_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 CLOUD_DIRECT_DEMO_OBJS = build/cloud_direct_vmmu_control_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
+CLOUD_EDGE_MAVSIM_DEMO_OBJS = build/cloud_edge_mavsim_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 DPDK_SERVER_OBJS = build/runtime_dpdk_server.o build/runtime.o
 
 # DPDK 的编译和链接标志 (通过 pkg-config 获取)
@@ -51,6 +54,10 @@ $(MSMP_DEMO): $(MSMP_DEMO_OBJS)
 
 $(CLOUD_DIRECT_DEMO): $(CLOUD_DIRECT_DEMO_OBJS)
 	@echo "Linking cloud direct demo: $@"
+	$(CC) $^ -o $@ $(LDFLAGS)
+
+$(CLOUD_EDGE_MAVSIM_DEMO): $(CLOUD_EDGE_MAVSIM_DEMO_OBJS)
+	@echo "Linking cloud-edge mavsim demo: $@"
 	$(CC) $^ -o $@ $(LDFLAGS)
 
 $(DPDK_SERVER): $(DPDK_SERVER_OBJS)
@@ -117,6 +124,10 @@ build/msmp_multi_uav_demo.o: msmp_multi_uav_demo.c vmmu_api.h runtime_client.h r
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/cloud_direct_vmmu_control_demo.o: cloud_direct_vmmu_control_demo.c vmmu_api.h runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/cloud_edge_mavsim_demo.o: cloud_edge_mavsim_demo.c vmmu_api.h runtime_client.h runtime.h | build
 	@echo "Compiling C: $<"
 	$(CC) $(CFLAGS) -c $< -o $@
 
