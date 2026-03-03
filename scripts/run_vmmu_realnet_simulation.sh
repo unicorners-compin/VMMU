@@ -14,9 +14,16 @@ ACK_WINDOW="${ACK_WINDOW:-64}"
 BASE_UDP_PORT="${BASE_UDP_PORT:-40400}"
 BASE_TCP_PORT="${BASE_TCP_PORT:-40500}"
 REPAIR_MAX_ROUNDS="${REPAIR_MAX_ROUNDS:-3}"
+COMMIT_INTERVAL="${COMMIT_INTERVAL:-8}"
+QUERY_INTERVAL="${QUERY_INTERVAL:-32}"
+EPOCH_BYTES="${EPOCH_BYTES:-1048576}"
 REPORT_DIR="${REPORT_DIR:-docs/dev/reports}"
 BASELINE_BYTES="${BASELINE_BYTES:-67108864}"
 BASELINE_CHUNK="${BASELINE_CHUNK:-1024}"
+RUNS_PER_CASE="${RUNS_PER_CASE:-3}"
+CASE_TIMEOUT_SEC="${CASE_TIMEOUT_SEC:-45}"
+ENABLE_FASTPROTO="${ENABLE_FASTPROTO:-0}"
+ENABLE_QUIC="${ENABLE_QUIC:-0}"
 RUN_NONCE="${RUN_NONCE:-$(( (10#$(date +%S) * 17 + $$) % 1000 ))}"
 
 if [[ -n "${DOCKER:-}" ]]; then
@@ -30,6 +37,23 @@ fi
 mkdir -p "${REPORT_DIR}"
 ts="$(date +%Y-%m-%d_%H%M%S)"
 report="${REPORT_DIR}/${ts}-realnet-sim.md"
+
+run_with_timeout() {
+  local sec="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --signal=TERM "${sec}" "$@"
+  else
+    "$@"
+  fi
+}
+
+cleanup_residual() {
+  "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc \
+    "pkill -x runtime_udp_server || true; pkill -x tcp_fast_rx || true; pkill -x udp_raw_rx || true; pkill -x fast_proto_rx || true; pkill -f quic_fast_rx.py || true" >/dev/null 2>&1 || true
+  "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc \
+    "pkill -x runtime_udp_bench || true; pkill -x tcp_fast_tx || true; pkill -x udp_raw_tx || true; pkill -x fast_proto_tx || true; pkill -f quic_fast_tx.py || true" >/dev/null 2>&1 || true
+}
 
 ensure_env() {
   if ! "${DOCKER_CMD[@]}" inspect "${TX_CONTAINER}" >/dev/null 2>&1 || \
@@ -100,41 +124,78 @@ run_case() {
   local slog="/tmp/vmmu_server_${profile}_${mode}_${udp_port}.log"
   local log="/tmp/vmmu_bench_${profile}_${mode}_${udp_port}.log"
   local cmd=""
+  local sum_thr=0
+  local sum_retry=0
+  local sum_soft=0
+  local sum_repair=0
+  local sum_fail=0
+  local ok_runs=0
+  local fail_reason="ok"
 
   PROFILE="${profile}" TX_CONTAINER="${TX_CONTAINER}" RX_CONTAINER="${RX_CONTAINER}" \
     bash scripts/apply_vmmu_netem_profile.sh >/dev/null
 
-  "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc \
-    "pkill -x runtime_udp_server || true; nohup env BENCH_LCORE=1 /tmp/runtime_udp_server 0.0.0.0 ${udp_port} ${tcp_port} >${slog} 2>&1 &"
-  sleep 1
+  for r in $(seq 1 "${RUNS_PER_CASE}"); do
+    cleanup_residual
+    "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc \
+      "pkill -x runtime_udp_server || true; nohup env BENCH_LCORE=1 /tmp/runtime_udp_server 0.0.0.0 ${udp_port} ${tcp_port} >${slog}.${r} 2>&1 &"
+    sleep 1
 
-  case "${mode}" in
-    reliable)
-      cmd="FC_SINGLE_ALLOC=1 /tmp/runtime_udp_bench ${RX_IP} ${udp_port} ${PAYLOAD} 1 ${ACK_WINDOW} ${DURATION}"
-      ;;
-    hybrid_no_repair)
-      cmd="FC_SINGLE_ALLOC=1 FC_COMMIT_QUERY=1 FC_CTRL_TCP=1 FC_CTRL_TCP_PORT=${tcp_port} /tmp/runtime_udp_bench ${RX_IP} ${udp_port} ${PAYLOAD} 1 ${ACK_WINDOW} ${DURATION}"
-      ;;
-    hybrid_repair)
-      cmd="FC_SINGLE_ALLOC=1 FC_COMMIT_QUERY=1 FC_CTRL_TCP=1 FC_CTRL_TCP_PORT=${tcp_port} FC_CTRL_REPAIR=1 FC_CTRL_REPAIR_MAX_ROUNDS=${REPAIR_MAX_ROUNDS} /tmp/runtime_udp_bench ${RX_IP} ${udp_port} ${PAYLOAD} 1 ${ACK_WINDOW} ${DURATION}"
-      ;;
-    *)
-      echo "unknown mode=${mode}" >&2
-      exit 1
-      ;;
-  esac
+    case "${mode}" in
+      reliable)
+        cmd="FC_SINGLE_ALLOC=1 /tmp/runtime_udp_bench ${RX_IP} ${udp_port} ${PAYLOAD} 1 ${ACK_WINDOW} ${DURATION}"
+        ;;
+      hybrid_no_repair)
+        cmd="FC_SINGLE_ALLOC=1 FC_COMMIT_QUERY=1 FC_CTRL_TCP=1 FC_CTRL_TCP_PORT=${tcp_port} FC_COMMIT_INTERVAL=${COMMIT_INTERVAL} FC_QUERY_INTERVAL=${QUERY_INTERVAL} FC_EPOCH_BYTES=${EPOCH_BYTES} /tmp/runtime_udp_bench ${RX_IP} ${udp_port} ${PAYLOAD} 1 ${ACK_WINDOW} ${DURATION}"
+        ;;
+      hybrid_repair)
+        cmd="FC_SINGLE_ALLOC=1 FC_COMMIT_QUERY=1 FC_CTRL_TCP=1 FC_CTRL_TCP_PORT=${tcp_port} FC_COMMIT_INTERVAL=${COMMIT_INTERVAL} FC_QUERY_INTERVAL=${QUERY_INTERVAL} FC_EPOCH_BYTES=${EPOCH_BYTES} FC_CTRL_REPAIR=1 FC_CTRL_REPAIR_MAX_ROUNDS=${REPAIR_MAX_ROUNDS} /tmp/runtime_udp_bench ${RX_IP} ${udp_port} ${PAYLOAD} 1 ${ACK_WINDOW} ${DURATION}"
+        ;;
+      *)
+        echo "unknown mode=${mode}" >&2
+        exit 1
+        ;;
+    esac
 
-  "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc "${cmd}; echo RC=\$?" | tee "${log}" >/dev/null
+    set +e
+    run_with_timeout "${CASE_TIMEOUT_SEC}" "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc "${cmd}; echo RC=\$?" | tee "${log}.${r}" >/dev/null
+    local run_rc=$?
+    set -e
+    if [[ "${run_rc}" -ne 0 ]]; then
+      fail_reason="timeout_or_exec_error"
+      continue
+    fi
 
-  local rc thr retry soft repair fail
-  rc="$(extract_metric '^RC=' "${log}" | cut -d= -f2)"
-  thr="$(extract_metric '^payload throughput:' "${log}" | sed -E 's/^payload throughput: ([0-9.]+) Gbps.*/\1/')"
-  retry="$(extract_metric '^runtime stats:' "${log}" | sed -E 's/.*retry=([0-9]+).*/\1/')"
-  soft="$(extract_metric '^commit/query soft-fail rounds:' "${log}" | awk '{print $4}' || true)"
-  repair="$(extract_metric '^repair chunks:' "${log}" | awk '{print $3}' || true)"
-  fail="$(extract_metric '^repair rounds:' "${log}" | awk '{print $5}' || true)"
+    local rc thr retry soft repair fail
+    rc="$(extract_metric '^RC=' "${log}.${r}" | cut -d= -f2)"
+    thr="$(extract_metric '^payload throughput:' "${log}.${r}" | sed -E 's/^payload throughput: ([0-9.]+) Gbps.*/\1/')"
+    retry="$(extract_metric '^runtime stats:' "${log}.${r}" | sed -E 's/.*retry=([0-9]+).*/\1/')"
+    soft="$(extract_metric '^commit/query soft-fail rounds:' "${log}.${r}" | awk '{print $4}' || true)"
+    repair="$(extract_metric '^repair chunks:' "${log}.${r}" | awk '{print $3}' || true)"
+    fail="$(extract_metric '^repair rounds:' "${log}.${r}" | awk '{print $5}' || true)"
+    if [[ "${rc:-1}" != "0" ]]; then
+      fail_reason="runtime_rc_${rc:-1}"
+      continue
+    fi
+    sum_thr=$(awk -v a="${sum_thr}" -v b="${thr:-0}" 'BEGIN{printf "%.9f", a+b}')
+    sum_retry=$((sum_retry + ${retry:-0}))
+    sum_soft=$((sum_soft + ${soft:-0}))
+    sum_repair=$((sum_repair + ${repair:-0}))
+    sum_fail=$((sum_fail + ${fail:-0}))
+    ok_runs=$((ok_runs + 1))
+  done
 
-  echo "${profile}|${mode}|${rc:-1}|${thr:-0}|${retry:-0}|${soft:-0}|${repair:-0}|${fail:-0}"
+  if [[ "${ok_runs}" -eq 0 ]]; then
+    echo "${profile}|${mode}|1|0|0|0|0|0|0/${RUNS_PER_CASE}|${fail_reason}"
+    return 0
+  fi
+  local avg_thr avg_retry avg_soft avg_repair avg_fail
+  avg_thr=$(awk -v s="${sum_thr}" -v n="${ok_runs}" 'BEGIN{printf "%.3f", s/n}')
+  avg_retry=$((sum_retry / ok_runs))
+  avg_soft=$((sum_soft / ok_runs))
+  avg_repair=$((sum_repair / ok_runs))
+  avg_fail=$((sum_fail / ok_runs))
+  echo "${profile}|${mode}|0|${avg_thr}|${avg_retry}|${avg_soft}|${avg_repair}|${avg_fail}|${ok_runs}/${RUNS_PER_CASE}|${fail_reason}"
 }
 
 run_transport_compare() {
@@ -151,6 +212,7 @@ run_transport_compare() {
   local udp_fastproto_gbps="NA"
   local udp_raw_gbps="NA"
   local quic_gbps="NA"
+  cleanup_residual
 
   PROFILE="${profile}" TX_CONTAINER="${TX_CONTAINER}" RX_CONTAINER="${RX_CONTAINER}" \
     bash scripts/apply_vmmu_netem_profile.sh >/dev/null
@@ -158,7 +220,7 @@ run_transport_compare() {
   "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc \
     "pkill -x tcp_fast_rx || true; nohup /tmp/tcp_fast_rx 0.0.0.0 ${tcp_port} >/tmp/tcp_fast_rx_${tcp_port}.log 2>&1 &"
   sleep 1
-  "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc \
+  run_with_timeout "${CASE_TIMEOUT_SEC}" "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc \
     "/tmp/tcp_fast_tx ${RX_IP} ${tcp_port} ${BASELINE_BYTES} ${BASELINE_CHUNK}" | tee "${tcp_log}" >/dev/null
   tcp_gbps="$(extract_metric 'throughput=' "${tcp_log}" | sed -E 's/.*throughput=([0-9.]+) Gbps.*/\1/')"
   tcp_gbps="${tcp_gbps:-NA}"
@@ -166,27 +228,32 @@ run_transport_compare() {
   "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc \
     "pkill -x udp_raw_rx || true; nohup /tmp/udp_raw_rx 0.0.0.0 ${udp_port} >/tmp/udp_raw_rx_${udp_port}.log 2>&1 &"
   sleep 1
-  "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc \
+  run_with_timeout "${CASE_TIMEOUT_SEC}" "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc \
     "/tmp/udp_raw_tx ${RX_IP} ${udp_port} ${BASELINE_BYTES} ${BASELINE_CHUNK}" | tee "${udp_raw_log}" >/dev/null
   udp_raw_gbps="$(extract_metric 'throughput=' "${udp_raw_log}" | sed -E 's/.*throughput=([0-9.]+) Gbps.*/\1/')"
   udp_raw_gbps="${udp_raw_gbps:-NA}"
 
-  "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc \
-    "pkill -x fast_proto_rx || true; nohup /tmp/fast_proto_rx 0.0.0.0 ${udp_port} >/tmp/fast_proto_rx_${udp_port}.log 2>&1 &"
-  sleep 1
-  "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc \
-    "/tmp/fast_proto_tx ${RX_IP} ${udp_port} ${BASELINE_BYTES}" | tee "${udp_log}" >/dev/null
-  udp_fastproto_gbps="$(extract_metric 'throughput=' "${udp_log}" | sed -E 's/.*throughput=([0-9.]+) Gbps.*/\1/')"
-  udp_fastproto_gbps="${udp_fastproto_gbps:-NA}"
+  if [[ "${ENABLE_FASTPROTO}" == "1" ]]; then
+    "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc \
+      "pkill -x fast_proto_rx || true; nohup /tmp/fast_proto_rx 0.0.0.0 ${udp_port} >/tmp/fast_proto_rx_${udp_port}.log 2>&1 &"
+    sleep 1
+    run_with_timeout "${CASE_TIMEOUT_SEC}" "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc \
+      "/tmp/fast_proto_tx ${RX_IP} ${udp_port} ${BASELINE_BYTES}" | tee "${udp_log}" >/dev/null
+    udp_fastproto_gbps="$(extract_metric 'throughput=' "${udp_log}" | sed -E 's/.*throughput=([0-9.]+) Gbps.*/\1/')"
+    udp_fastproto_gbps="${udp_fastproto_gbps:-NA}"
+  else
+    udp_fastproto_gbps="N/A(skipped)"
+  fi
 
-  if "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc "python3 -c 'import aioquic' >/dev/null 2>&1" && \
+  if [[ "${ENABLE_QUIC}" == "1" ]] && \
+     "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc "python3 -c 'import aioquic' >/dev/null 2>&1" && \
      "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc "python3 -c 'import aioquic' >/dev/null 2>&1"; then
     local ok=0
     "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc \
       "nohup python3 /tmp/quic_fast_rx.py 0.0.0.0 ${quic_port} /tmp/quic_cert.pem /tmp/quic_key.pem >/tmp/quic_fast_rx_${quic_port}.log 2>&1 &"
     sleep 1
     for _ in 1 2 3; do
-      if "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc \
+      if run_with_timeout "${CASE_TIMEOUT_SEC}" "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc \
         "python3 /tmp/quic_fast_tx.py ${RX_IP} ${quic_port} ${BASELINE_BYTES}" >"${quic_log}" 2>&1; then
         ok=1
         break
@@ -236,9 +303,16 @@ echo "[4/4] write report"
   echo "- profiles: ${PROFILES}"
   echo "- baseline_bytes(tcp/udp/quic): ${BASELINE_BYTES}"
   echo "- baseline_chunk(tcp/udp_raw): ${BASELINE_CHUNK}"
+  echo "- runs_per_case: ${RUNS_PER_CASE}"
+  echo "- case_timeout_sec: ${CASE_TIMEOUT_SEC}"
+  echo "- hybrid_commit_interval: ${COMMIT_INTERVAL}"
+  echo "- hybrid_query_interval: ${QUERY_INTERVAL}"
+  echo "- hybrid_epoch_bytes: ${EPOCH_BYTES}"
+  echo "- enable_fastproto: ${ENABLE_FASTPROTO}"
+  echo "- enable_quic: ${ENABLE_QUIC}"
   echo
-  echo "| profile | mode | rc | throughput_gbps | retry | soft_fail_rounds | repair_chunks | fail_rounds |"
-  echo "|---|---|---:|---:|---:|---:|---:|---:|"
+  echo "| profile | mode | rc | throughput_gbps | retry | soft_fail_rounds | repair_chunks | fail_rounds | ok_runs | fail_reason |"
+  echo "|---|---|---:|---:|---:|---:|---:|---:|---:|---|"
   for r in "${rows[@]}"; do
     echo "| ${r//|/ | } |"
   done
