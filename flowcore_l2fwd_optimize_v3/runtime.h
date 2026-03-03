@@ -57,6 +57,7 @@ enum fc_runtime_status {
     FC_RUNTIME_ENOSPACE = 5,
     FC_RUNTIME_EUNSUPPORTED = 6,
     FC_RUNTIME_EREPLAY = 7,
+    FC_RUNTIME_ELATE_REPLAY = 8,
 };
 
 struct fc_runtime_hdr {

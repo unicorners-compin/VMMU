@@ -6,43 +6,11 @@
 #include <rte_cycles.h>
 #include <rte_eal.h>
 
+#include "edge_runtime_bridge.h"
 #include "runtime.h"
 #include "vmmu_api.h"
 
 #define MAX_UAV 64
-#define MAVSIM_MAGIC 0x4d53u
-
-struct uav_state {
-    uint32_t uav_id;
-    uint32_t round_id;
-    int32_t px;
-    int32_t py;
-    int32_t pz;
-    uint32_t battery_pct;
-    uint64_t cmd_ts_us;
-    uint64_t state_ts_us;
-};
-
-struct cloud_cmd {
-    uint32_t uav_id;
-    uint32_t round_id;
-    int16_t vx;
-    int16_t vy;
-    int16_t vz;
-    int16_t yaw_rate;
-    uint64_t cmd_ts_us;
-};
-
-struct mavsim_frame {
-    uint16_t magic;
-    uint16_t seq;
-    uint16_t uav_id;
-    int16_t vx;
-    int16_t vy;
-    int16_t vz;
-    int16_t yaw_rate;
-    uint16_t crc;
-};
 
 static uint64_t now_us(void)
 {
@@ -87,16 +55,6 @@ static int u64_cmp(const void *a, const void *b)
     return 0;
 }
 
-static uint16_t frame_crc(const struct mavsim_frame *f)
-{
-    const uint8_t *p = (const uint8_t *)f;
-    uint16_t x = 0;
-    size_t n = sizeof(*f) - sizeof(f->crc);
-    for (size_t i = 0; i < n; i++)
-        x = (uint16_t)(x ^ p[i]);
-    return x;
-}
-
 static void cloud_calc_cmd(const struct uav_state *s, struct cloud_cmd *c)
 {
     int32_t tx = 0;
@@ -135,6 +93,7 @@ int main(int argc, char **argv)
     uint8_t peer_ip[16] = {0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20};
     uint32_t uav_n = 8;
     uint32_t rounds = 200;
+    uint32_t edge_hz = 100000;
     vmmu_handle_t *h = NULL;
     vmmu_ptr_t *state_ptrs = NULL;
     vmmu_ptr_t *cmd_ptrs = NULL;
@@ -143,17 +102,17 @@ int main(int argc, char **argv)
     uint64_t lat_sum = 0;
     uint64_t cmd_ok = 0;
     uint64_t cmd_total = 0;
-    uint64_t frame_ok = 0;
-    uint64_t frame_total = 0;
-    uint16_t seq = 1;
+    struct edge_bridge bridge;
     int rc = 0;
 
     if (argc > 1)
         uav_n = (uint32_t)strtoul(argv[1], NULL, 10);
     if (argc > 2)
         rounds = (uint32_t)strtoul(argv[2], NULL, 10);
+    if (argc > 3)
+        edge_hz = (uint32_t)strtoul(argv[3], NULL, 10);
     if (uav_n == 0 || uav_n > MAX_UAV || rounds == 0) {
-        printf("usage: %s [uav_count<=64] [rounds]\n", argv[0]);
+        printf("usage: %s [uav_count<=64] [rounds] [edge_hz]\n", argv[0]);
         return 1;
     }
 
@@ -181,6 +140,7 @@ int main(int argc, char **argv)
         rc = 5;
         goto out;
     }
+    edge_bridge_init(&bridge, edge_hz, now_us());
 
     for (uint32_t i = 0; i < uav_n; i++) {
         if (vmmu_malloc(h, (uint32_t)sizeof(struct uav_state), &state_ptrs[i]) != FC_RUNTIME_OK ||
@@ -235,8 +195,8 @@ int main(int argc, char **argv)
 
         for (uint32_t i = 0; i < uav_n; i++) {
             struct cloud_cmd c;
-            struct mavsim_frame f;
             vmmu_commit_token_t tok;
+            int applied = 0;
 
             if (vmmu_load(h, cmd_ptrs[i], 0, (uint8_t *)&c, (uint32_t)sizeof(c)) != FC_RUNTIME_OK) {
                 printf("FAIL: edge load cmd i=%u r=%u\n", i, r);
@@ -244,36 +204,20 @@ int main(int argc, char **argv)
                 goto out;
             }
 
-            frame_total++;
-            memset(&f, 0, sizeof(f));
-            f.magic = MAVSIM_MAGIC;
-            f.seq = seq++;
-            f.uav_id = (uint16_t)c.uav_id;
-            f.vx = c.vx;
-            f.vy = c.vy;
-            f.vz = c.vz;
-            f.yaw_rate = c.yaw_rate;
-            f.crc = frame_crc(&f);
-
-            if (f.magic != MAVSIM_MAGIC || f.crc != frame_crc(&f)) {
-                continue;
+            while (applied == 0) {
+                applied = edge_bridge_apply(&bridge, &c, &sim_state[i], now_us());
+                if (applied < 0) {
+                    printf("FAIL: edge bridge apply i=%u r=%u\n", i, r);
+                    rc = 11;
+                    goto out;
+                }
             }
-            frame_ok++;
-
-            sim_state[i].round_id = c.round_id;
-            sim_state[i].px += f.vx;
-            sim_state[i].py += f.vy;
-            sim_state[i].pz += f.vz;
-            sim_state[i].cmd_ts_us = c.cmd_ts_us;
-            sim_state[i].state_ts_us = now_us();
-            if (sim_state[i].battery_pct > 0)
-                sim_state[i].battery_pct -= 1u;
 
             if (vmmu_store(h, state_ptrs[i], 0, (const uint8_t *)&sim_state[i], (uint32_t)sizeof(sim_state[i])) != FC_RUNTIME_OK ||
                 vmmu_commit(h, state_ptrs[i], &tok) != FC_RUNTIME_OK ||
                 vmmu_wait(h, state_ptrs[i], &tok, 2000) != 0) {
                 printf("FAIL: edge publish state i=%u r=%u\n", i, r);
-                rc = 11;
+                rc = 12;
                 goto out;
             }
         }
@@ -283,12 +227,12 @@ int main(int argc, char **argv)
             uint64_t lat;
             if (vmmu_load(h, state_ptrs[i], 0, (uint8_t *)&s2, (uint32_t)sizeof(s2)) != FC_RUNTIME_OK) {
                 printf("FAIL: cloud verify state i=%u r=%u\n", i, r);
-                rc = 12;
+                rc = 13;
                 goto out;
             }
             if (s2.round_id != r) {
                 printf("FAIL: stale state i=%u r=%u got=%u\n", i, r, s2.round_id);
-                rc = 13;
+                rc = 14;
                 goto out;
             }
             lat = (s2.state_ts_us > s2.cmd_ts_us) ? (s2.state_ts_us - s2.cmd_ts_us) : 0;
@@ -303,9 +247,11 @@ int main(int argc, char **argv)
         printf("RESULT: OK\n");
         printf("METRIC uav_count=%u\n", uav_n);
         printf("METRIC rounds=%u\n", rounds);
+        printf("METRIC edge_hz=%u\n", edge_hz);
         printf("METRIC ops=%lu\n", (unsigned long)total_ops);
         printf("METRIC cmd_success_rate=%.4f\n", cmd_total ? 100.0 * (double)cmd_ok / (double)cmd_total : 0.0);
-        printf("METRIC mavsim_frame_ok_rate=%.4f\n", frame_total ? 100.0 * (double)frame_ok / (double)frame_total : 0.0);
+        printf("METRIC mavsim_frame_ok_rate=%.4f\n",
+               bridge.frame_total ? 100.0 * (double)bridge.frame_ok / (double)bridge.frame_total : 0.0);
         printf("METRIC e2e_latency_avg_us=%.2f\n", total_ops ? (double)lat_sum / (double)total_ops : 0.0);
         printf("METRIC e2e_latency_p99_us=%lu\n", (unsigned long)e2e_lat[(total_ops * 99u) / 100u]);
     }

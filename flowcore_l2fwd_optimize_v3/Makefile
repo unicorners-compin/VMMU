@@ -24,7 +24,7 @@ PLUGIN_OBJS = build/nv12_gray_patch.o
 DEMO_OBJS = build/vmmu_api_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 MSMP_DEMO_OBJS = build/msmp_multi_uav_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 CLOUD_DIRECT_DEMO_OBJS = build/cloud_direct_vmmu_control_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
-CLOUD_EDGE_MAVSIM_DEMO_OBJS = build/cloud_edge_mavsim_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
+CLOUD_EDGE_MAVSIM_DEMO_OBJS = build/cloud_edge_mavsim_demo.o build/edge_runtime_bridge.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 DPDK_SERVER_OBJS = build/runtime_dpdk_server.o build/runtime.o
 
 # DPDK 的编译和链接标志 (通过 pkg-config 获取)
@@ -127,7 +127,11 @@ build/cloud_direct_vmmu_control_demo.o: cloud_direct_vmmu_control_demo.c vmmu_ap
 	@echo "Compiling C: $<"
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/cloud_edge_mavsim_demo.o: cloud_edge_mavsim_demo.c vmmu_api.h runtime_client.h runtime.h | build
+build/cloud_edge_mavsim_demo.o: cloud_edge_mavsim_demo.c edge_runtime_bridge.h vmmu_api.h runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/edge_runtime_bridge.o: edge_runtime_bridge.c edge_runtime_bridge.h | build
 	@echo "Compiling C: $<"
 	$(CC) $(CFLAGS) -c $< -o $@
 

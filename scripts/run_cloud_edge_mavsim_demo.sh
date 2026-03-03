@@ -8,6 +8,7 @@ mkdir -p "${LOG_DIR}"
 
 UAVS="${UAVS:-8}"
 ROUNDS="${ROUNDS:-200}"
+EDGE_HZ="${EDGE_HZ:-100000}"
 MIN_CMD_PCT="${MIN_CMD_PCT:-99.90}"
 MIN_FRAME_PCT="${MIN_FRAME_PCT:-99.90}"
 MAX_E2E_P99_US="${MAX_E2E_P99_US:-5000}"
@@ -18,8 +19,8 @@ LOG_FILE="${LOG_DIR}/cloud_edge_mavsim_${TS}.log"
 echo "[cloud-edge-mavsim] build demo"
 make -C "${FLOWCORE_DIR}" cloud-edge-mavsim-demo -j4 >/tmp/cloud_edge_mavsim_build_${TS}.log 2>&1
 
-echo "[cloud-edge-mavsim] run demo uavs=${UAVS} rounds=${ROUNDS}"
-"${FLOWCORE_DIR}/cloud-edge-mavsim-demo" "${UAVS}" "${ROUNDS}" | tee "${LOG_FILE}"
+echo "[cloud-edge-mavsim] run demo uavs=${UAVS} rounds=${ROUNDS} edge_hz=${EDGE_HZ}"
+"${FLOWCORE_DIR}/cloud-edge-mavsim-demo" "${UAVS}" "${ROUNDS}" "${EDGE_HZ}" | tee "${LOG_FILE}"
 
 cmd_rate="$(awk -F= '/^METRIC cmd_success_rate=/{print $2}' "${LOG_FILE}" | tail -1)"
 frame_rate="$(awk -F= '/^METRIC mavsim_frame_ok_rate=/{print $2}' "${LOG_FILE}" | tail -1)"
