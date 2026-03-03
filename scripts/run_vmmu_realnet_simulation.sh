@@ -25,6 +25,52 @@ CASE_TIMEOUT_SEC="${CASE_TIMEOUT_SEC:-45}"
 ENABLE_FASTPROTO="${ENABLE_FASTPROTO:-0}"
 ENABLE_QUIC="${ENABLE_QUIC:-0}"
 RUN_NONCE="${RUN_NONCE:-$(( (10#$(date +%S) * 17 + $$) % 1000 ))}"
+BASELINE_PROFILE="${BASELINE_PROFILE:-paper_v1}"
+
+apply_baseline_profile() {
+  case "${BASELINE_PROFILE}" in
+    paper_v1)
+      PROFILES="baseline,metro,wan,harsh"
+      PAYLOAD="262144"
+      DURATION="2"
+      ACK_WINDOW="16"
+      REPAIR_MAX_ROUNDS="3"
+      COMMIT_INTERVAL="8"
+      QUERY_INTERVAL="32"
+      EPOCH_BYTES="1048576"
+      BASELINE_BYTES="67108864"
+      BASELINE_CHUNK="1024"
+      RUNS_PER_CASE="3"
+      CASE_TIMEOUT_SEC="45"
+      ENABLE_FASTPROTO="0"
+      ENABLE_QUIC="0"
+      ;;
+    custom|none|"")
+      ;;
+    *)
+      echo "unknown BASELINE_PROFILE=${BASELINE_PROFILE}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+row_health() {
+  local rc="$1"
+  local fail_rounds="$2"
+  local replay_late_total="$3"
+  local ok_runs="$4"
+  local ok_num="${ok_runs%/*}"
+  local ok_den="${ok_runs#*/}"
+  if [[ "${rc}" != "0" || "${ok_num}" != "${ok_den}" ]]; then
+    echo "FAIL"
+    return
+  fi
+  if [[ "${fail_rounds}" != "0" || "${replay_late_total}" != "0" ]]; then
+    echo "WARN"
+    return
+  fi
+  echo "PASS"
+}
 
 if [[ -n "${DOCKER:-}" ]]; then
   read -r -a DOCKER_CMD <<< "${DOCKER}"
@@ -33,6 +79,8 @@ elif sudo -n docker ps >/dev/null 2>&1; then
 else
   DOCKER_CMD=(docker)
 fi
+
+apply_baseline_profile
 
 mkdir -p "${REPORT_DIR}"
 ts="$(date +%Y-%m-%d_%H%M%S)"
@@ -325,9 +373,13 @@ done
 
 echo "[4/4] write report"
 {
+  overall_health="PASS"
+  fail_cases=0
+  warn_cases=0
   echo "# 真实网络仿真矩阵报告（自动生成）"
   echo
   echo "- 日期: ${ts}"
+  echo "- baseline_profile: ${BASELINE_PROFILE}"
   echo "- payload: ${PAYLOAD}"
   echo "- duration: ${DURATION}s"
   echo "- ack_window: ${ACK_WINDOW}"
@@ -341,12 +393,33 @@ echo "[4/4] write report"
   echo "- hybrid_epoch_bytes: ${EPOCH_BYTES}"
   echo "- enable_fastproto: ${ENABLE_FASTPROTO}"
   echo "- enable_quic: ${ENABLE_QUIC}"
+  echo "- health_rule: PASS(rc=0 且 ok_runs满额 且 fail_rounds=0 且 replay_late_total=0); WARN(其余非失败); FAIL(rc!=0 或 ok_runs不满)"
   echo
-  echo "| profile | mode | rc | throughput_gbps | retry | soft_fail_rounds | repair_chunks | fail_rounds | replay_total | replay_late_total | replay_write | replay_late_write | replay_free | replay_max_sid | replay_max_count | ok_runs | fail_reason |"
-  echo "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+  echo "| profile | mode | rc | throughput_gbps | retry | soft_fail_rounds | repair_chunks | fail_rounds | replay_total | replay_late_total | replay_write | replay_late_write | replay_free | replay_max_sid | replay_max_count | ok_runs | fail_reason | health |"
+  echo "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|"
   for r in "${rows[@]}"; do
-    echo "| ${r//|/ | } |"
+    IFS='|' read -r c_profile c_mode c_rc c_thr c_retry c_soft c_repair c_fail \
+      c_replay_total c_replay_late_total c_replay_write c_replay_late_write c_replay_free \
+      c_replay_max_sid c_replay_max_count c_ok_runs c_fail_reason <<< "${r}"
+    row_h="$(row_health "${c_rc}" "${c_fail}" "${c_replay_late_total}" "${c_ok_runs}")"
+    if [[ "${row_h}" == "FAIL" ]]; then
+      fail_cases=$((fail_cases + 1))
+    elif [[ "${row_h}" == "WARN" ]]; then
+      warn_cases=$((warn_cases + 1))
+    fi
+    echo "| ${c_profile} | ${c_mode} | ${c_rc} | ${c_thr} | ${c_retry} | ${c_soft} | ${c_repair} | ${c_fail} | ${c_replay_total} | ${c_replay_late_total} | ${c_replay_write} | ${c_replay_late_write} | ${c_replay_free} | ${c_replay_max_sid} | ${c_replay_max_count} | ${c_ok_runs} | ${c_fail_reason} | ${row_h} |"
   done
+  if [[ "${fail_cases}" -gt 0 ]]; then
+    overall_health="FAIL"
+  elif [[ "${warn_cases}" -gt 0 ]]; then
+    overall_health="WARN"
+  fi
+  echo
+  echo "## 语义健康结论"
+  echo
+  echo "- overall_health: ${overall_health}"
+  echo "- fail_cases: ${fail_cases}"
+  echo "- warn_cases: ${warn_cases}"
   echo
   echo "## 传输层对照（同 netem profile）"
   echo
