@@ -182,3 +182,9 @@ LOOPS=10 bash scripts/m1_session_lock_stress.sh
 
 - 任意破坏性变更需新建 `api-contract-v2.md`。
 - v1 期间所有行为调整需先更新本文件，再改代码。
+
+## 10. 关联约定
+
+多 UAV 协同场景的内存语义约定见：
+
+- `docs/dev/memory-model-v1.md`
