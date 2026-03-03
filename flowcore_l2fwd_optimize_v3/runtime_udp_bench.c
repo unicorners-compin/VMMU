@@ -620,7 +620,7 @@ int main(int argc, char **argv)
     int pull_dual = 0;
     int async_bitmap = 0;
     int commit_dual = 0;
-    int single_alloc = 0;
+    int single_alloc = 1;
     int commit_query = 0;
     int strict_verify = 0;
     int ctrl_tcp = 0;
@@ -675,6 +675,8 @@ int main(int argc, char **argv)
         commit_dual = 1;
     if (getenv("FC_SINGLE_ALLOC"))
         single_alloc = 1;
+    if (getenv("FC_PER_ROUND_ALLOC"))
+        single_alloc = 0;
     if (getenv("FC_COMMIT_QUERY"))
         commit_query = 1;
     if (getenv("FC_STRICT_VERIFY"))
