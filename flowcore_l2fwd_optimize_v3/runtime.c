@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <rte_malloc.h>
+#include <rte_spinlock.h>
 
 #include "runtime.h"
 
@@ -55,6 +56,7 @@ typedef struct fc_runtime_session {
     uint32_t max_req_id;
     uint64_t bitmap[FC_RUNTIME_REQ_BITMAP_U64];
     uint64_t replay_total;
+    rte_spinlock_t lock;
 } fc_runtime_session_t;
 
 static uint8_t *g_heap;
@@ -76,6 +78,26 @@ static uint64_t g_replay_total = 0;
 static uint64_t g_replay_by_opcode[FC_RUNTIME_OP_MAX + 1];
 static uint64_t g_replay_late_total = 0;
 static uint64_t g_replay_late_by_opcode[FC_RUNTIME_OP_MAX + 1];
+static rte_spinlock_t g_sessions_create_lock;
+static int g_sessions_lock_ready = 0;
+
+static void session_slot_init(fc_runtime_session_t *s)
+{
+    if (!s)
+        return;
+    memset(s, 0, sizeof(*s));
+    rte_spinlock_init(&s->lock);
+}
+
+static void sessions_table_init(void)
+{
+    uint32_t i;
+
+    rte_spinlock_init(&g_sessions_create_lock);
+    for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++)
+        session_slot_init(&g_sessions[i]);
+    g_sessions_lock_ready = 1;
+}
 
 static uint64_t align_up_u64(uint64_t v, uint64_t align)
 {
@@ -290,38 +312,51 @@ static void req_bitmap_shift_left(uint64_t bitmap[FC_RUNTIME_REQ_BITMAP_U64], ui
 static fc_runtime_session_t *session_get_or_create(const uint8_t peer_ip[16], uint16_t session_id)
 {
     uint32_t i;
-    fc_runtime_session_t *free_slot = NULL;
 
     for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++) {
         fc_runtime_session_t *s = &g_sessions[i];
-        if (!s->used) {
-            if (!free_slot)
-                free_slot = s;
-            continue;
-        }
-        if (s->session_id == session_id && memcmp(s->peer_ip, peer_ip, 16) == 0)
+        if (s->used && s->session_id == session_id && memcmp(s->peer_ip, peer_ip, 16) == 0)
             return s;
     }
 
-    if (!free_slot)
-        return NULL;
+    rte_spinlock_lock(&g_sessions_create_lock);
+    {
+        fc_runtime_session_t *free_slot = NULL;
+        for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++) {
+            fc_runtime_session_t *s = &g_sessions[i];
+            if (s->used) {
+                if (s->session_id == session_id && memcmp(s->peer_ip, peer_ip, 16) == 0) {
+                    rte_spinlock_unlock(&g_sessions_create_lock);
+                    return s;
+                }
+                continue;
+            }
+            if (!free_slot)
+                free_slot = s;
+        }
+        if (!free_slot) {
+            rte_spinlock_unlock(&g_sessions_create_lock);
+            return NULL;
+        }
 
-    memset(free_slot, 0, sizeof(*free_slot));
-    free_slot->used = 1;
-    free_slot->session_id = session_id;
-    memcpy(free_slot->peer_ip, peer_ip, 16);
-    return free_slot;
+        session_slot_init(free_slot);
+        free_slot->used = 1;
+        free_slot->session_id = session_id;
+        memcpy(free_slot->peer_ip, peer_ip, 16);
+        rte_spinlock_unlock(&g_sessions_create_lock);
+        return free_slot;
+    }
 }
 
 static void replay_record(fc_runtime_session_t *s, uint8_t opcode, int late)
 {
-    g_replay_total++;
+    __atomic_add_fetch(&g_replay_total, 1, __ATOMIC_RELAXED);
     if (opcode <= FC_RUNTIME_OP_MAX)
-        g_replay_by_opcode[opcode]++;
+        __atomic_add_fetch(&g_replay_by_opcode[opcode], 1, __ATOMIC_RELAXED);
     if (late) {
-        g_replay_late_total++;
+        __atomic_add_fetch(&g_replay_late_total, 1, __ATOMIC_RELAXED);
         if (opcode <= FC_RUNTIME_OP_MAX)
-            g_replay_late_by_opcode[opcode]++;
+            __atomic_add_fetch(&g_replay_late_by_opcode[opcode], 1, __ATOMIC_RELAXED);
     }
     if (s)
         s->replay_total++;
@@ -331,14 +366,16 @@ static int session_accept_req(fc_runtime_session_t *s, uint8_t opcode, uint32_t 
 {
     uint32_t delta;
     uint32_t back;
+    int status = FC_RUNTIME_OK;
 
     if (!s || req_id == 0)
         return FC_RUNTIME_EINVAL;
+    rte_spinlock_lock(&s->lock);
 
     if (s->max_req_id == 0) {
         s->max_req_id = req_id;
         req_bitmap_mark(s->bitmap, 0);
-        return FC_RUNTIME_OK;
+        goto out;
     }
 
     if (req_id > s->max_req_id) {
@@ -346,21 +383,25 @@ static int session_accept_req(fc_runtime_session_t *s, uint8_t opcode, uint32_t 
         req_bitmap_shift_left(s->bitmap, delta);
         s->max_req_id = req_id;
         req_bitmap_mark(s->bitmap, 0);
-        return FC_RUNTIME_OK;
+        goto out;
     }
 
     back = s->max_req_id - req_id;
     if (back >= FC_RUNTIME_REQ_WINDOW) {
         replay_record(s, opcode, 1);
-        return FC_RUNTIME_ELATE_REPLAY;
+        status = FC_RUNTIME_ELATE_REPLAY;
+        goto out;
     }
     if (req_bitmap_test(s->bitmap, back)) {
         replay_record(s, opcode, 0);
-        return FC_RUNTIME_EREPLAY;
+        status = FC_RUNTIME_EREPLAY;
+        goto out;
     }
 
     req_bitmap_mark(s->bitmap, back);
-    return FC_RUNTIME_OK;
+out:
+    rte_spinlock_unlock(&s->lock);
+    return status;
 }
 
 static void runtime_copy_1024(uint8_t *dst, const uint8_t *src)
@@ -851,7 +892,7 @@ int fc_runtime_init(size_t heap_bytes, uint64_t base_offset)
     memset(g_regions, 0, sizeof(g_regions));
     for (i = 0; i < FC_RUNTIME_MAX_REGIONS; i++)
         g_regions[i].generation = 1;
-    memset(g_sessions, 0, sizeof(g_sessions));
+    sessions_table_init();
     g_req_total = 0;
     g_replay_total = 0;
     memset(g_replay_by_opcode, 0, sizeof(g_replay_by_opcode));
@@ -880,7 +921,7 @@ void fc_runtime_fini(void)
     g_base_offset = 0;
     g_heap_from_rte = 0;
     g_block_num = 0;
-    memset(g_sessions, 0, sizeof(g_sessions));
+    sessions_table_init();
     g_req_total = 0;
     g_replay_total = 0;
     memset(g_replay_by_opcode, 0, sizeof(g_replay_by_opcode));
@@ -932,7 +973,7 @@ int fc_runtime_handle(uint8_t *payload, uint16_t payload_len)
 
     {
         fc_runtime_session_t *sess = session_get_or_create(h.peer_ip, h.session_id);
-        g_req_total++;
+        __atomic_add_fetch(&g_req_total, 1, __ATOMIC_RELAXED);
         if (!sess) {
             h.status = FC_RUNTIME_ENOSPACE;
             h.flags |= FC_RUNTIME_F_ACK;
@@ -1290,24 +1331,33 @@ void fc_runtime_get_stats(struct fc_runtime_stats *out)
     if (!out)
         return;
     memset(out, 0, sizeof(*out));
-    out->req_total = g_req_total;
-    out->replay_total = g_replay_total;
+    out->req_total = __atomic_load_n(&g_req_total, __ATOMIC_RELAXED);
+    out->replay_total = __atomic_load_n(&g_replay_total, __ATOMIC_RELAXED);
     for (i = 0; i <= FC_RUNTIME_OP_MAX; i++)
-        out->replay_by_opcode[i] = g_replay_by_opcode[i];
-    out->replay_late_total = g_replay_late_total;
+        out->replay_by_opcode[i] = __atomic_load_n(&g_replay_by_opcode[i], __ATOMIC_RELAXED);
+    out->replay_late_total = __atomic_load_n(&g_replay_late_total, __ATOMIC_RELAXED);
     for (i = 0; i <= FC_RUNTIME_OP_MAX; i++)
-        out->replay_late_by_opcode[i] = g_replay_late_by_opcode[i];
+        out->replay_late_by_opcode[i] = __atomic_load_n(&g_replay_late_by_opcode[i], __ATOMIC_RELAXED);
 
     for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++) {
-        const fc_runtime_session_t *s = &g_sessions[i];
+        fc_runtime_session_t *s = &g_sessions[i];
+        uint64_t s_replay_total = 0;
+        uint16_t s_id = 0;
+
         if (!s->used)
             continue;
+        if (g_sessions_lock_ready)
+            rte_spinlock_lock(&s->lock);
+        s_replay_total = s->replay_total;
+        s_id = s->session_id;
+        if (g_sessions_lock_ready)
+            rte_spinlock_unlock(&s->lock);
         sess_used++;
-        if (s->replay_total > 0)
+        if (s_replay_total > 0)
             sess_replay++;
-        if (s->replay_total > max_replay) {
-            max_replay = s->replay_total;
-            max_sid = s->session_id;
+        if (s_replay_total > max_replay) {
+            max_replay = s_replay_total;
+            max_sid = s_id;
         }
     }
     out->session_used = sess_used;
@@ -1319,11 +1369,18 @@ void fc_runtime_get_stats(struct fc_runtime_stats *out)
 void fc_runtime_reset_stats(void)
 {
     uint32_t i;
-    g_req_total = 0;
-    g_replay_total = 0;
-    memset(g_replay_by_opcode, 0, sizeof(g_replay_by_opcode));
-    g_replay_late_total = 0;
-    memset(g_replay_late_by_opcode, 0, sizeof(g_replay_late_by_opcode));
-    for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++)
+    __atomic_store_n(&g_req_total, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_replay_total, 0, __ATOMIC_RELAXED);
+    for (i = 0; i <= FC_RUNTIME_OP_MAX; i++)
+        __atomic_store_n(&g_replay_by_opcode[i], 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_replay_late_total, 0, __ATOMIC_RELAXED);
+    for (i = 0; i <= FC_RUNTIME_OP_MAX; i++)
+        __atomic_store_n(&g_replay_late_by_opcode[i], 0, __ATOMIC_RELAXED);
+    for (i = 0; i < FC_RUNTIME_MAX_SESSIONS; i++) {
+        if (g_sessions_lock_ready)
+            rte_spinlock_lock(&g_sessions[i].lock);
         g_sessions[i].replay_total = 0;
+        if (g_sessions_lock_ready)
+            rte_spinlock_unlock(&g_sessions[i].lock);
+    }
 }
