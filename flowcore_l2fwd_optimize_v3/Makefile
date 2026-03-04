@@ -10,6 +10,8 @@ DEMO = vmmu-api-demo
 MSMP_DEMO = msmp-multi-uav-demo
 # cloud direct vmmu control demo
 CLOUD_DIRECT_DEMO = cloud-direct-vmmu-demo
+# cloud edge memory controller demo (cloud-only controller)
+CLOUD_EDGE_CTRL_DEMO = cloud-edge-memory-controller-demo
 # cloud-edge mavlink simulation demo
 CLOUD_EDGE_MAVSIM_DEMO = cloud-edge-mavsim-demo
 # dpdk runtime server
@@ -24,6 +26,7 @@ PLUGIN_OBJS = build/nv12_gray_patch.o
 DEMO_OBJS = build/vmmu_api_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 MSMP_DEMO_OBJS = build/msmp_multi_uav_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 CLOUD_DIRECT_DEMO_OBJS = build/cloud_direct_vmmu_control_demo.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
+CLOUD_EDGE_CTRL_DEMO_OBJS = build/cloud_edge_memory_controller.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 CLOUD_EDGE_MAVSIM_DEMO_OBJS = build/cloud_edge_mavsim_demo.o build/edge_runtime_bridge.o build/runtime.o build/runtime_client.o build/runtime_client_dpdk.o build/runtime_dpdk_transport.o build/vmmu_api.o
 DPDK_SERVER_OBJS = build/runtime_dpdk_server.o build/runtime.o
 
@@ -54,6 +57,10 @@ $(MSMP_DEMO): $(MSMP_DEMO_OBJS)
 
 $(CLOUD_DIRECT_DEMO): $(CLOUD_DIRECT_DEMO_OBJS)
 	@echo "Linking cloud direct demo: $@"
+	$(CC) $^ -o $@ $(LDFLAGS)
+
+$(CLOUD_EDGE_CTRL_DEMO): $(CLOUD_EDGE_CTRL_DEMO_OBJS)
+	@echo "Linking cloud edge controller demo: $@"
 	$(CC) $^ -o $@ $(LDFLAGS)
 
 $(CLOUD_EDGE_MAVSIM_DEMO): $(CLOUD_EDGE_MAVSIM_DEMO_OBJS)
@@ -124,6 +131,10 @@ build/msmp_multi_uav_demo.o: msmp_multi_uav_demo.c vmmu_api.h runtime_client.h r
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/cloud_direct_vmmu_control_demo.o: cloud_direct_vmmu_control_demo.c vmmu_api.h runtime_client.h runtime.h | build
+	@echo "Compiling C: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/cloud_edge_memory_controller.o: cloud_edge_memory_controller.c vmmu_api.h runtime_client.h runtime.h | build
 	@echo "Compiling C: $<"
 	$(CC) $(CFLAGS) -c $< -o $@
 
