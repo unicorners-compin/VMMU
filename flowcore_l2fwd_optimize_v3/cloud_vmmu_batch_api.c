@@ -3,6 +3,7 @@
 #include <rte_ether.h>
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -278,6 +279,25 @@ static int find_uav_index(map_row_t rows[MAX_UAV], uint32_t n, uint32_t uav_id)
     return -1;
 }
 
+static uint64_t mono_us_now(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a;
+    uint64_t y = *(const uint64_t *)b;
+    if (x < y)
+        return -1;
+    if (x > y)
+        return 1;
+    return 0;
+}
+
 static void usage(const char *prog)
 {
     printf("Usage:\n");
@@ -285,6 +305,7 @@ static void usage(const char *prog)
     printf("  %s <edge_ip> <edge_port> <map_csv> read-cmd   <uav_list|all>\n", prog);
     printf("  %s <edge_ip> <edge_port> <map_csv> write-cmd  <uav_list|all> <lat> <lon> <alt> <speed> <round_id>\n", prog);
     printf("  %s <edge_ip> <edge_port> <map_csv> write-read-check <writer_uav_id> <observer_uav_id> <lat> <lon> <alt> <speed> <round_id>\n", prog);
+    printf("  %s <edge_ip> <edge_port> <map_csv> bench-cmd-rw <uav_list|all> <iterations> <round_base>\n", prog);
 }
 
 int main(int argc, char **argv)
@@ -565,6 +586,227 @@ int main(int argc, char **argv)
             return 20;
         }
         printf("CHECK_PASS writer=%u observer=%u\n", writer_uav_id, observer_uav_id);
+    } else if (strcmp(op, "bench-cmd-rw") == 0) {
+        uint32_t iterations, round_base;
+        uint64_t t_all0, t_all1;
+        uint64_t *lat_us = NULL;
+        uint64_t *iter_lat_us = NULL;
+        uint64_t lat_count = 0;
+        uint64_t lat_cap;
+        uint64_t pair_ok = 0;
+        uint64_t pair_err = 0;
+        uint64_t op_ok = 0;
+        uint64_t lat_sum = 0;
+        uint64_t err_set_session = 0;
+        uint64_t err_write = 0;
+        uint64_t err_write_enotfound = 0;
+        uint64_t err_write_ereplay = 0;
+        uint64_t err_write_elate = 0;
+        uint64_t err_write_other = 0;
+        uint64_t err_read = 0;
+        uint64_t err_mismatch = 0;
+        uint64_t p50, p95, p99;
+        double elapsed_s, pair_rate, op_rate;
+
+        if (argc < 8) {
+            usage(argv[0]);
+            return 11;
+        }
+        iterations = (uint32_t)strtoul(argv[6], NULL, 10);
+        round_base = (uint32_t)strtoul(argv[7], NULL, 10);
+        if (iterations == 0 || sel_n == 0) {
+            printf("FAIL: iterations and selected UAVs must be > 0\n");
+            return 21;
+        }
+
+        lat_cap = (uint64_t)iterations * (uint64_t)sel_n;
+        lat_us = (uint64_t *)calloc((size_t)lat_cap, sizeof(uint64_t));
+        if (!lat_us) {
+            printf("FAIL: no memory for latency samples\n");
+            return 22;
+        }
+
+        t_all0 = mono_us_now();
+        for (uint32_t it = 0; it < iterations; it++) {
+            uint64_t iter_t0 = mono_us_now();
+            uint64_t iter_t1;
+            uint64_t iter_lat_count = 0;
+            uint64_t iter_lat_sum = 0;
+            uint64_t iter_ok = 0;
+            uint64_t iter_err = 0;
+            uint64_t iter_err_set_session = 0;
+            uint64_t iter_err_write = 0;
+            uint64_t iter_err_write_enotfound = 0;
+            uint64_t iter_err_write_ereplay = 0;
+            uint64_t iter_err_write_elate = 0;
+            uint64_t iter_err_write_other = 0;
+            uint64_t iter_err_read = 0;
+            uint64_t iter_err_mismatch = 0;
+            uint64_t iter_p50 = 0;
+            uint64_t iter_p95 = 0;
+            uint64_t iter_p99 = 0;
+            double iter_elapsed_s;
+            double iter_pair_rate;
+
+            if (!iter_lat_us) {
+                iter_lat_us = (uint64_t *)calloc((size_t)sel_n, sizeof(uint64_t));
+                if (!iter_lat_us) {
+                    free(lat_us);
+                    printf("FAIL: no memory for iter latency samples\n");
+                    return 24;
+                }
+            }
+            for (uint32_t i = 0; i < n; i++) {
+                uav_cmd_t wr;
+                uav_cmd_t rd;
+                uint64_t t0, t1;
+                uint32_t round_id;
+
+                if (!selected[i])
+                    continue;
+                round_id = round_base + it;
+                memset(&wr, 0, sizeof(wr));
+                wr.uav_id = rows[i].uav_id;
+                wr.round_id = round_id;
+                wr.target_lat = 39.900000 + ((double)(rows[i].uav_id % 100u) * 1e-6);
+                wr.target_lon = 116.400000 + ((double)(rows[i].uav_id % 100u) * 1e-6);
+                wr.target_alt = 120.0 + (double)(rows[i].uav_id % 30u);
+                wr.speed = 3.0f + (float)(rows[i].uav_id % 5u) * 0.1f;
+
+                rc = fc_runtime_client_set_session(&client, rows[i].cmd.session_id);
+                if (rc != FC_RUNTIME_OK) {
+                    pair_err++;
+                    iter_err++;
+                    err_set_session++;
+                    iter_err_set_session++;
+                    continue;
+                }
+                t0 = mono_us_now();
+                rc = fc_runtime_client_remote_write(&client, &rows[i].cmd, (const uint8_t *)&wr, (uint32_t)sizeof(wr));
+                if (rc != FC_RUNTIME_OK) {
+                    pair_err++;
+                    iter_err++;
+                    err_write++;
+                    iter_err_write++;
+                    if (rc == FC_RUNTIME_ENOTFOUND) {
+                        err_write_enotfound++;
+                        iter_err_write_enotfound++;
+                    } else if (rc == FC_RUNTIME_EREPLAY) {
+                        err_write_ereplay++;
+                        iter_err_write_ereplay++;
+                    } else if (rc == FC_RUNTIME_ELATE_REPLAY) {
+                        err_write_elate++;
+                        iter_err_write_elate++;
+                    } else {
+                        err_write_other++;
+                        iter_err_write_other++;
+                    }
+                    continue;
+                }
+                rc = fc_runtime_client_remote_read(&client, &rows[i].cmd, 0, (uint32_t)sizeof(rd), (uint8_t *)&rd);
+                t1 = mono_us_now();
+                if (rc != FC_RUNTIME_OK) {
+                    pair_err++;
+                    iter_err++;
+                    err_read++;
+                    iter_err_read++;
+                    continue;
+                }
+                if (rd.round_id != round_id || fabs(rd.target_alt - wr.target_alt) > 1e-6) {
+                    pair_err++;
+                    iter_err++;
+                    err_mismatch++;
+                    iter_err_mismatch++;
+                    continue;
+                }
+                pair_ok++;
+                iter_ok++;
+                op_ok += 2;
+                if (lat_count < lat_cap) {
+                    lat_us[lat_count++] = (t1 >= t0) ? (t1 - t0) : 0;
+                    lat_sum += lat_us[lat_count - 1];
+                }
+                if (iter_lat_count < sel_n) {
+                    iter_lat_us[iter_lat_count++] = (t1 >= t0) ? (t1 - t0) : 0;
+                    iter_lat_sum += iter_lat_us[iter_lat_count - 1];
+                }
+            }
+
+            iter_t1 = mono_us_now();
+            if (iter_lat_count > 0) {
+                qsort(iter_lat_us, (size_t)iter_lat_count, sizeof(uint64_t), cmp_u64);
+                iter_p50 = iter_lat_us[(iter_lat_count - 1) * 50 / 100];
+                iter_p95 = iter_lat_us[(iter_lat_count - 1) * 95 / 100];
+                iter_p99 = iter_lat_us[(iter_lat_count - 1) * 99 / 100];
+            }
+            iter_elapsed_s = (iter_t1 > iter_t0) ? ((double)(iter_t1 - iter_t0) / 1000000.0) : 1e-9;
+            iter_pair_rate = (double)iter_ok / iter_elapsed_s;
+            printf("BENCH_ITER idx=%u ok=%" PRIu64 " err=%" PRIu64
+                   " err_set_session=%" PRIu64 " err_write=%" PRIu64 " err_read=%" PRIu64 " err_mismatch=%" PRIu64
+                   " err_write_enotfound=%" PRIu64 " err_write_ereplay=%" PRIu64 " err_write_elate=%" PRIu64 " err_write_other=%" PRIu64
+                   " latency_us_p50=%" PRIu64 " latency_us_p95=%" PRIu64 " latency_us_p99=%" PRIu64
+                   " latency_us_mean=%.3f pair_per_sec=%.3f elapsed_s=%.3f\n",
+                   it,
+                   iter_ok,
+                   iter_err,
+                   iter_err_set_session,
+                   iter_err_write,
+                   iter_err_read,
+                   iter_err_mismatch,
+                   iter_err_write_enotfound,
+                   iter_err_write_ereplay,
+                   iter_err_write_elate,
+                   iter_err_write_other,
+                   iter_p50,
+                   iter_p95,
+                   iter_p99,
+                   (iter_lat_count > 0) ? ((double)iter_lat_sum / (double)iter_lat_count) : 0.0,
+                   iter_pair_rate,
+                   iter_elapsed_s);
+        }
+        t_all1 = mono_us_now();
+
+        if (lat_count == 0 || t_all1 <= t_all0) {
+            free(iter_lat_us);
+            free(lat_us);
+            printf("FAIL: no valid samples\n");
+            return 23;
+        }
+
+        qsort(lat_us, (size_t)lat_count, sizeof(uint64_t), cmp_u64);
+        p50 = lat_us[(lat_count - 1) * 50 / 100];
+        p95 = lat_us[(lat_count - 1) * 95 / 100];
+        p99 = lat_us[(lat_count - 1) * 99 / 100];
+        elapsed_s = (double)(t_all1 - t_all0) / 1000000.0;
+        pair_rate = (double)pair_ok / elapsed_s;
+        op_rate = (double)op_ok / elapsed_s;
+
+        printf("BENCH_SUMMARY selected=%u iterations=%u pair_ok=%" PRIu64 " pair_err=%" PRIu64
+               " err_set_session=%" PRIu64 " err_write=%" PRIu64 " err_read=%" PRIu64 " err_mismatch=%" PRIu64
+               " err_write_enotfound=%" PRIu64 " err_write_ereplay=%" PRIu64 " err_write_elate=%" PRIu64 " err_write_other=%" PRIu64
+               " latency_us_p50=%" PRIu64 " latency_us_p95=%" PRIu64 " latency_us_p99=%" PRIu64
+               " latency_us_mean=%.3f pair_per_sec=%.3f op_per_sec=%.3f elapsed_s=%.3f\n",
+               sel_n,
+               iterations,
+               pair_ok,
+               pair_err,
+               err_set_session,
+               err_write,
+               err_read,
+               err_mismatch,
+               err_write_enotfound,
+               err_write_ereplay,
+               err_write_elate,
+               err_write_other,
+               p50,
+               p95,
+               p99,
+               (double)lat_sum / (double)lat_count,
+               pair_rate,
+               op_rate,
+               elapsed_s);
+        free(iter_lat_us);
+        free(lat_us);
     } else {
         usage(argv[0]);
         return 12;

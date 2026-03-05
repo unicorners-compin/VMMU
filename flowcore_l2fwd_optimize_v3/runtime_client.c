@@ -9,6 +9,28 @@
 #define FC_RUNTIME_RECOVERY_MAX_ROUNDS 16u
 #define FC_RUNTIME_EIO_RX -1002
 #define FC_RUNTIME_EIO_MISMATCH -1003
+#define FC_RUNTIME_CLIENT_MAX_INFLIGHT_LIMIT 4u
+
+static uint32_t runtime_next_req_id(struct fc_runtime_client *c)
+{
+    return __atomic_fetch_add(&c->req_seq, 1u, __ATOMIC_RELAXED);
+}
+
+static uint8_t runtime_parse_max_inflight_env(void)
+{
+    const char *v = getenv("FC_CLIENT_MAX_INFLIGHT");
+    char *end = NULL;
+    unsigned long n;
+
+    if (!v || v[0] == '\0')
+        return 1;
+    n = strtoul(v, &end, 10);
+    if (!end || *end != '\0' || n == 0)
+        return 1;
+    if (n > FC_RUNTIME_CLIENT_MAX_INFLIGHT_LIMIT)
+        n = FC_RUNTIME_CLIENT_MAX_INFLIGHT_LIMIT;
+    return (uint8_t)n;
+}
 
 static void hdr_hton(struct fc_runtime_hdr *h)
 {
@@ -106,14 +128,21 @@ static int runtime_exchange_retry(struct fc_runtime_client *c,
 {
     uint32_t i;
     int err = FC_RUNTIME_ENOTFOUND;
-    uint32_t expected = 0;
+    uint32_t active;
+    uint32_t max_inflight;
 
     if (!c || !req_h)
         return FC_RUNTIME_EINVAL;
-    if (!__atomic_compare_exchange_n(&c->pending_active, &expected, 1, 0,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        c->stat_pending_busy++;
-        return FC_RUNTIME_EUNSUPPORTED;
+    max_inflight = c->max_inflight == 0 ? 1u : (uint32_t)c->max_inflight;
+    while (1) {
+        active = __atomic_load_n(&c->pending_active, __ATOMIC_ACQUIRE);
+        if (active >= max_inflight) {
+            c->stat_pending_busy++;
+            return FC_RUNTIME_EUNSUPPORTED;
+        }
+        if (__atomic_compare_exchange_n(&c->pending_active, &active, active + 1u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
     }
     c->pending_req_id = req_h->req_id;
     c->pending_opcode = req_h->opcode;
@@ -135,7 +164,7 @@ static int runtime_exchange_retry(struct fc_runtime_client *c,
 
     c->pending_req_id = 0;
     c->pending_opcode = 0;
-    __atomic_store_n(&c->pending_active, 0, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&c->pending_active, 1u, __ATOMIC_ACQ_REL);
     return err;
 }
 
@@ -177,7 +206,7 @@ static int send_write_chunk(struct fc_runtime_client *c,
     req.magic = FC_RUNTIME_MAGIC;
     req.version = FC_RUNTIME_VERSION;
     req.opcode = opcode;
-    req.req_id = c->req_seq++;
+    req.req_id = runtime_next_req_id(c);
     req.session_id = mem->session_id;
     memcpy(req.peer_ip, mem->peer_ip, 16);
     req.vaddr = mem->vaddr;
@@ -309,6 +338,7 @@ int fc_runtime_client_init(struct fc_runtime_client *c,
     c->timeout_ms = timeout_ms == 0 ? 100 : timeout_ms;
     c->req_seq = 1;
     c->session_id = 1;
+    c->max_inflight = runtime_parse_max_inflight_env();
     return FC_RUNTIME_OK;
 }
 
@@ -339,7 +369,6 @@ int fc_runtime_client_set_session(struct fc_runtime_client *c, uint16_t session_
     if (!c || session_id == 0)
         return FC_RUNTIME_EINVAL;
     c->session_id = session_id;
-    c->req_seq = 1;
     return FC_RUNTIME_OK;
 }
 
@@ -361,7 +390,7 @@ int fc_runtime_client_remote_malloc(struct fc_runtime_client *c,
     req.version = FC_RUNTIME_VERSION;
     req.opcode = FC_RUNTIME_OP_REMOTE_MALLOC;
     req.flags = FC_RUNTIME_F_ACK;
-    req.req_id = c->req_seq++;
+    req.req_id = runtime_next_req_id(c);
     req.session_id = c->session_id;
     memcpy(req.peer_ip, peer_ip, 16);
     req.size = bytes;
@@ -578,7 +607,7 @@ int fc_runtime_client_remote_read(struct fc_runtime_client *c,
     req.version = FC_RUNTIME_VERSION;
     req.opcode = FC_RUNTIME_OP_READ;
     req.flags = FC_RUNTIME_F_ACK;
-    req.req_id = c->req_seq++;
+    req.req_id = runtime_next_req_id(c);
     req.session_id = mem->session_id;
     memcpy(req.peer_ip, mem->peer_ip, 16);
     req.vaddr = mem->vaddr;
@@ -610,7 +639,7 @@ int fc_runtime_client_remote_free(struct fc_runtime_client *c,
     req.version = FC_RUNTIME_VERSION;
     req.opcode = FC_RUNTIME_OP_FREE;
     req.flags = FC_RUNTIME_F_ACK;
-    req.req_id = c->req_seq++;
+    req.req_id = runtime_next_req_id(c);
     req.session_id = mem->session_id;
     memcpy(req.peer_ip, mem->peer_ip, 16);
     req.vaddr = mem->vaddr;
@@ -644,7 +673,7 @@ int fc_runtime_client_remote_commit(struct fc_runtime_client *c,
     req.version = FC_RUNTIME_VERSION;
     req.opcode = FC_RUNTIME_OP_COMMIT;
     req.flags = FC_RUNTIME_F_ACK;
-    req.req_id = c->req_seq++;
+    req.req_id = runtime_next_req_id(c);
     req.session_id = mem->session_id;
     memcpy(req.peer_ip, mem->peer_ip, 16);
     req.vaddr = mem->vaddr;
@@ -678,7 +707,7 @@ int fc_runtime_client_remote_query(struct fc_runtime_client *c,
     req.version = FC_RUNTIME_VERSION;
     req.opcode = FC_RUNTIME_OP_QUERY;
     req.flags = FC_RUNTIME_F_ACK;
-    req.req_id = c->req_seq++;
+    req.req_id = runtime_next_req_id(c);
     req.session_id = mem->session_id;
     memcpy(req.peer_ip, mem->peer_ip, 16);
     req.vaddr = mem->vaddr;

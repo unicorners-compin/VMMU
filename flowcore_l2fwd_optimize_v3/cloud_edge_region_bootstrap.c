@@ -273,12 +273,6 @@ int main(int argc, char **argv)
             return 8;
         }
     }
-    rc = fc_runtime_client_set_session(&client, session_id);
-    if (rc != FC_RUNTIME_OK) {
-        printf("FAIL: fc_runtime_client_set_session rc=%d\n", rc);
-        return 5;
-    }
-
     fp = fopen(map_path, "w");
     if (!fp) {
         perror("fopen map_path");
@@ -291,6 +285,16 @@ int main(int argc, char **argv)
         char ip32[33];
         struct fc_runtime_remote_mem state_mem;
         struct fc_runtime_remote_mem cmd_mem;
+        uint16_t uav_session = (uint16_t)(session_id + (uint16_t)i);
+        if (uav_session == 0)
+            uav_session = 1;
+
+        rc = fc_runtime_client_set_session(&client, uav_session);
+        if (rc != FC_RUNTIME_OK) {
+            printf("FAIL: fc_runtime_client_set_session uav=%u rc=%d\n", i, rc);
+            fclose(fp);
+            return 5;
+        }
 
         make_peer_ip(i, peer_ip);
         ip_hex(peer_ip, ip32);
@@ -312,7 +316,7 @@ int main(int argc, char **argv)
                 "%u,%s,%u,%llu,%u,%u,%u,%u,%u,%llu,%u,%u,%u,%u,%u\n",
                 i,
                 ip32,
-                (unsigned)session_id,
+                (unsigned)uav_session,
                 (unsigned long long)state_mem.vaddr,
                 (unsigned)state_mem.size,
                 (unsigned)state_mem.region_id,
