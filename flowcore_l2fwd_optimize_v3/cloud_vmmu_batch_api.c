@@ -325,6 +325,8 @@ static void usage(const char *prog)
     printf("  %s <edge_ip> <edge_port> <map_csv> write-read-check <writer_uav_id> <observer_uav_id> <lat> <lon> <alt> <speed> <round_id>\n", prog);
     printf("  %s <edge_ip> <edge_port> <map_csv> bench-cmd-rw <uav_list|all> <iterations> <round_base>\n", prog);
     printf("  %s <edge_ip> <edge_port> <map_csv> bench-cmd-rw-failclose <uav_list|all> <iterations> <round_base> <fail_threshold>\n", prog);
+    printf("     env: FAILCLOSE_PROBE_INTERVAL (default 2), FAILCLOSE_UNFREEZE_SUCCESSES (default 1)\n");
+    printf("          FAILCLOSE_INJECT_UAV_ID, FAILCLOSE_INJECT_FROM_ITER, FAILCLOSE_INJECT_UNTIL_ITER(optional)\n");
 }
 
 int main(int argc, char **argv)
@@ -830,10 +832,14 @@ int main(int argc, char **argv)
         uint32_t iterations, round_base, fail_threshold;
         uint32_t inject_uav = 0xffffffffu;
         uint32_t inject_from_iter = 0xffffffffu;
+        uint32_t inject_until_iter = 0xffffffffu;
+        uint32_t probe_interval = 2;
+        uint32_t unfreeze_successes = 1;
         uint64_t t_all0, t_all1;
         uint64_t *lat_us = NULL;
         uint64_t *iter_lat_us = NULL;
         uint32_t *consecutive_fail = NULL;
+        uint32_t *probe_success = NULL;
         uint8_t *frozen = NULL;
         uint64_t lat_count = 0;
         uint64_t lat_cap;
@@ -842,6 +848,9 @@ int main(int argc, char **argv)
         uint64_t op_ok = 0;
         uint64_t lat_sum = 0;
         uint64_t freeze_events = 0;
+        uint64_t unfreeze_events = 0;
+        uint64_t probe_attempts = 0;
+        uint64_t probe_ok = 0;
         uint64_t frozen_uav = 0;
         uint64_t skipped_frozen = 0;
         uint64_t p50, p95, p99;
@@ -859,18 +868,27 @@ int main(int argc, char **argv)
             return 25;
         }
         if (parse_u32_env("FAILCLOSE_INJECT_UAV_ID", &inject_uav, 0xffffffffu) != 0 ||
-            parse_u32_env("FAILCLOSE_INJECT_FROM_ITER", &inject_from_iter, 0xffffffffu) != 0) {
+            parse_u32_env("FAILCLOSE_INJECT_FROM_ITER", &inject_from_iter, 0xffffffffu) != 0 ||
+            parse_u32_env("FAILCLOSE_INJECT_UNTIL_ITER", &inject_until_iter, 0xffffffffu) != 0 ||
+            parse_u32_env("FAILCLOSE_PROBE_INTERVAL", &probe_interval, 2) != 0 ||
+            parse_u32_env("FAILCLOSE_UNFREEZE_SUCCESSES", &unfreeze_successes, 1) != 0) {
             printf("FAIL: invalid FAILCLOSE_INJECT_UAV_ID/FAILCLOSE_INJECT_FROM_ITER\n");
+            return 26;
+        }
+        if (probe_interval == 0 || unfreeze_successes == 0) {
+            printf("FAIL: FAILCLOSE_PROBE_INTERVAL and FAILCLOSE_UNFREEZE_SUCCESSES must be > 0\n");
             return 26;
         }
 
         lat_cap = (uint64_t)iterations * (uint64_t)sel_n;
         lat_us = (uint64_t *)calloc((size_t)lat_cap, sizeof(uint64_t));
         consecutive_fail = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
+        probe_success = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
         frozen = (uint8_t *)calloc((size_t)n, 1);
-        if (!lat_us || !consecutive_fail || !frozen) {
+        if (!lat_us || !consecutive_fail || !probe_success || !frozen) {
             free(lat_us);
             free(consecutive_fail);
+            free(probe_success);
             free(frozen);
             printf("FAIL: no memory for fail-close bench\n");
             return 27;
@@ -886,6 +904,9 @@ int main(int argc, char **argv)
             uint64_t iter_err = 0;
             uint64_t iter_skipped = 0;
             uint64_t iter_new_freeze = 0;
+            uint64_t iter_probe = 0;
+            uint64_t iter_probe_ok = 0;
+            uint64_t iter_new_unfreeze = 0;
             uint64_t iter_p50 = 0;
             uint64_t iter_p95 = 0;
             uint64_t iter_p99 = 0;
@@ -912,6 +933,65 @@ int main(int argc, char **argv)
                 if (!selected[i])
                     continue;
                 if (frozen[i]) {
+                    if ((it % probe_interval) == 0) {
+                        uav_cmd_t pwr;
+                        uav_cmd_t prd;
+                        uint32_t round_id_probe = round_base + it;
+                        int prc;
+                        uint8_t injected = 0;
+
+                        probe_attempts++;
+                        iter_probe++;
+
+                        memset(&pwr, 0, sizeof(pwr));
+                        pwr.uav_id = rows[i].uav_id;
+                        pwr.round_id = round_id_probe;
+                        pwr.target_lat = 39.900000 + ((double)(rows[i].uav_id % 100u) * 1e-6);
+                        pwr.target_lon = 116.400000 + ((double)(rows[i].uav_id % 100u) * 1e-6);
+                        pwr.target_alt = 120.0 + (double)(rows[i].uav_id % 30u);
+                        pwr.speed = 3.0f + (float)(rows[i].uav_id % 5u) * 0.1f;
+
+                        prc = fc_runtime_client_set_session(&client, rows[i].cmd.session_id);
+                        if (prc == FC_RUNTIME_OK) {
+                            if (rows[i].uav_id == inject_uav &&
+                                it >= inject_from_iter &&
+                                (inject_until_iter == 0xffffffffu || it <= inject_until_iter)) {
+                                prc = FC_RUNTIME_ENOTFOUND;
+                                injected = 1;
+                            } else {
+                                prc = fc_runtime_client_remote_write(&client, &rows[i].cmd, (const uint8_t *)&pwr, (uint32_t)sizeof(pwr));
+                            }
+                        }
+                        if (prc == FC_RUNTIME_OK) {
+                            prc = fc_runtime_client_remote_read(
+                                &client, &rows[i].cmd, 0, (uint32_t)sizeof(prd), (uint8_t *)&prd);
+                            if (prc == FC_RUNTIME_OK &&
+                                prd.round_id == round_id_probe &&
+                                fabs(prd.target_alt - pwr.target_alt) <= 1e-6) {
+                                probe_success[i]++;
+                                probe_ok++;
+                                iter_probe_ok++;
+                                if (probe_success[i] >= unfreeze_successes) {
+                                    frozen[i] = 0;
+                                    consecutive_fail[i] = 0;
+                                    probe_success[i] = 0;
+                                    unfreeze_events++;
+                                    iter_new_unfreeze++;
+                                    if (frozen_uav > 0)
+                                        frozen_uav--;
+                                    printf("FAILCLOSE_EVENT unfreeze uav=%u idx=%u iter=%u\n",
+                                           rows[i].uav_id, i, it);
+                                }
+                            } else {
+                                probe_success[i] = 0;
+                            }
+                        } else {
+                            probe_success[i] = 0;
+                        }
+                        if (injected) {
+                            continue;
+                        }
+                    }
                     iter_skipped++;
                     skipped_frozen++;
                     continue;
@@ -934,7 +1014,9 @@ int main(int argc, char **argv)
                 }
 
                 t0 = mono_us_now();
-                if (rows[i].uav_id == inject_uav && it >= inject_from_iter) {
+                if (rows[i].uav_id == inject_uav &&
+                    it >= inject_from_iter &&
+                    (inject_until_iter == 0xffffffffu || it <= inject_until_iter)) {
                     rc = FC_RUNTIME_ENOTFOUND;
                 } else {
                     rc = fc_runtime_client_remote_write(&client, &rows[i].cmd, (const uint8_t *)&wr, (uint32_t)sizeof(wr));
@@ -989,7 +1071,8 @@ maybe_freeze:
             iter_elapsed_s = (iter_t1 > iter_t0) ? ((double)(iter_t1 - iter_t0) / 1000000.0) : 1e-9;
             iter_pair_rate = (double)iter_ok / iter_elapsed_s;
             printf("FAILCLOSE_ITER idx=%u ok=%" PRIu64 " err=%" PRIu64 " skipped=%" PRIu64
-                   " new_freeze=%" PRIu64 " frozen_uav=%" PRIu64
+                   " new_freeze=%" PRIu64 " new_unfreeze=%" PRIu64
+                   " probe=%" PRIu64 " probe_ok=%" PRIu64 " frozen_uav=%" PRIu64
                    " latency_us_p50=%" PRIu64 " latency_us_p95=%" PRIu64 " latency_us_p99=%" PRIu64
                    " latency_us_mean=%.3f pair_per_sec=%.3f elapsed_s=%.3f\n",
                    it,
@@ -997,6 +1080,9 @@ maybe_freeze:
                    iter_err,
                    iter_skipped,
                    iter_new_freeze,
+                   iter_new_unfreeze,
+                   iter_probe,
+                   iter_probe_ok,
                    frozen_uav,
                    iter_p50,
                    iter_p95,
@@ -1011,6 +1097,7 @@ maybe_freeze:
             free(iter_lat_us);
             free(lat_us);
             free(consecutive_fail);
+            free(probe_success);
             free(frozen);
             printf("FAIL: no valid samples\n");
             return 29;
@@ -1025,7 +1112,9 @@ maybe_freeze:
         op_rate = (double)op_ok / elapsed_s;
         printf("FAILCLOSE_SUMMARY selected=%u iterations=%u fail_threshold=%u"
                " pair_ok=%" PRIu64 " pair_err=%" PRIu64 " frozen_uav=%" PRIu64
-               " freeze_events=%" PRIu64 " skipped_frozen=%" PRIu64
+               " freeze_events=%" PRIu64 " unfreeze_events=%" PRIu64
+               " probe_attempts=%" PRIu64 " probe_ok=%" PRIu64
+               " skipped_frozen=%" PRIu64
                " latency_us_p50=%" PRIu64 " latency_us_p95=%" PRIu64 " latency_us_p99=%" PRIu64
                " latency_us_mean=%.3f pair_per_sec=%.3f op_per_sec=%.3f elapsed_s=%.3f\n",
                sel_n,
@@ -1035,6 +1124,9 @@ maybe_freeze:
                pair_err,
                frozen_uav,
                freeze_events,
+               unfreeze_events,
+               probe_attempts,
+               probe_ok,
                skipped_frozen,
                p50,
                p95,
@@ -1046,6 +1138,7 @@ maybe_freeze:
         free(iter_lat_us);
         free(lat_us);
         free(consecutive_fail);
+        free(probe_success);
         free(frozen);
     } else {
         usage(argv[0]);
