@@ -54,14 +54,14 @@
 
 - `uav_state`：
   - `uav_id`
-  - `round_id`
+  - `round_id`（兼作 `state_tick`，必须单调递增）
   - `proposed_cell`
   - `battery_pct`
   - `ts_us`
 
 - `uav_decision`：
   - `uav_id`
-  - `round_id`
+  - `round_id`（兼作 `cmd_seq`，必须单调递增）
   - `assigned_cell`
   - `valid`
 
@@ -80,6 +80,22 @@
 - 仅 `store`：不保证其他角色可见。
 - `commit + wait` 成功：视为该轮写入“对协同流程可见”。
 - 若 `wait` 超时：该轮写入视为失败，不进入本轮决策依据。
+
+## 5.1 最小补充机制（M0，当前主线）
+
+在不引入复杂一致性协议前，强制执行以下三条：
+
+1. `control/state` 分区
+- `UAV_STATE_REGION[i]`：仅 edge runtime 写，云端只读。
+- `UAV_DECISION_REGION[i]`：仅云端控制器写，edge runtime 只读。
+
+2. 最小防重复
+- edge runtime 执行命令前，必须校验 `cmd_seq(=round_id)`。
+- 仅当 `cmd_seq > last_cmd_seq` 才执行；旧值/重复值不得重复执行。
+
+3. 状态新鲜度
+- 云端决策前必须校验 `state_tick(=round_id)` 单调更新。
+- 若 `state_tick` 未前进，云端不得把该状态作为“本轮新状态”推进调度。
 
 ## 6. 轮次（Round）语义
 
@@ -142,3 +158,27 @@ v1 目标：
 
 - 修改语义：先改本文档，再改代码，再补回归。
 - 破坏性变更：新建 `memory-model-v2.md`，不得直接覆盖 v1 语义。
+
+## 12. 多基站接力（扩展语义，v1-compatible）
+
+在不引入全局一致性协议前提下，支持“多基站接力遥控”的最小模型：
+
+1. `writer_lease`（逻辑租约）
+- 字段：`active_writer_id`、`lease_epoch`、`lease_valid`。
+- 仅当前 `active_writer_id` 对应基站允许写 `UAV_DECISION_REGION[i]`。
+
+2. 命令写入约束
+- 命令至少携带：`writer_id`、`lease_epoch`、`cmd_seq`。
+- 接收侧仅接受：
+  - `writer_id == active_writer_id`
+  - `lease_epoch` 不落后于当前租约
+  - 同一 `lease_epoch` 内 `cmd_seq` 单调递增
+
+3. 接力切换规则
+- 从基站 A 切换到基站 B 时，必须先提升 `lease_epoch` 并更新 `active_writer_id`。
+- 切换后，A 的后续写入必须被拒绝；B 的新写入生效。
+
+说明：
+- 该模型是 `V1` 兼容扩展，不改变已有 `state/cmd` 分区约束。
+- 当前仓库可运行验证入口：
+  - `bash scripts/run_multi_bs_handover_demo.sh`

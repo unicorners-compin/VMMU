@@ -24,20 +24,6 @@ enum bridge_mode {
     BRIDGE_MODE_REMOTE_DPDK = 2,
 };
 
-typedef struct bridge_uav_slot {
-    uint8_t used;
-    uint32_t uav_id;
-
-    /* local mode */
-    vmmu_ptr_t state_ptr;
-    vmmu_ptr_t cmd_ptr;
-
-    /* remote mode */
-    struct fc_runtime_remote_mem state_mem;
-    struct fc_runtime_remote_mem cmd_mem;
-    uint8_t has_remote;
-} bridge_uav_slot_t;
-
 typedef struct bridge_uav_state {
     uint32_t uav_id;
     uint32_t round_id;
@@ -58,6 +44,26 @@ typedef struct bridge_uav_cmd {
     double target_alt;
     float priority;
 } bridge_uav_cmd_t;
+
+typedef struct bridge_uav_slot {
+    uint8_t used;
+    uint32_t uav_id;
+
+    /* local mode */
+    vmmu_ptr_t state_ptr;
+    vmmu_ptr_t cmd_ptr;
+
+    /* remote mode */
+    struct fc_runtime_remote_mem state_mem;
+    struct fc_runtime_remote_mem cmd_mem;
+    uint8_t has_remote;
+
+    /* minimal semantics guards */
+    uint32_t last_state_tick;
+    uint32_t last_cmd_seq;
+    uint8_t last_cmd_valid;
+    bridge_uav_cmd_t last_cmd;
+} bridge_uav_slot_t;
 
 typedef struct bridge_ctx {
     uint8_t inited;
@@ -638,6 +644,21 @@ int vmmu_ros2_bridge_step(uint32_t uav_id,
         return FC_RUNTIME_ENOSPACE;
     }
 
+    /*
+     * M0 stale-state guard (both local/remote modes):
+     * only strictly newer round(state_tick) can advance state.
+     */
+    if (slot->last_state_tick != 0 && round_id <= slot->last_state_tick) {
+        if (slot->last_cmd_valid) {
+            *out_lat = slot->last_cmd.target_lat;
+            *out_lon = slot->last_cmd.target_lon;
+            *out_alt = slot->last_cmd.target_alt;
+            *out_priority = slot->last_cmd.priority;
+            return FC_RUNTIME_OK;
+        }
+        return FC_RUNTIME_EREPLAY;
+    }
+
     if (g_ctx.mode == BRIDGE_MODE_LOCAL) {
         bridge_uav_state_t st;
         bridge_uav_state_t st_back;
@@ -674,6 +695,7 @@ int vmmu_ros2_bridge_step(uint32_t uav_id,
         if (rc != FC_RUNTIME_OK) {
             return rc;
         }
+        slot->last_state_tick = round_id;
 
         rc = vmmu_load(g_ctx.h, slot->state_ptr, 0, (uint8_t *)&st_back, (uint32_t)sizeof(st_back));
         if (rc != FC_RUNTIME_OK) {
@@ -699,10 +721,23 @@ int vmmu_ros2_bridge_step(uint32_t uav_id,
             return rc;
         }
 
-        *out_lat = cmd_back.target_lat;
-        *out_lon = cmd_back.target_lon;
-        *out_alt = cmd_back.target_alt;
-        *out_priority = cmd_back.priority;
+        if (cmd_back.uav_id != uav_id) {
+            return FC_RUNTIME_EINVAL;
+        }
+        if (slot->last_cmd_valid && cmd_back.round_id <= slot->last_cmd_seq) {
+            *out_lat = slot->last_cmd.target_lat;
+            *out_lon = slot->last_cmd.target_lon;
+            *out_alt = slot->last_cmd.target_alt;
+            *out_priority = slot->last_cmd.priority;
+            return FC_RUNTIME_OK;
+        }
+        slot->last_cmd_seq = cmd_back.round_id;
+        slot->last_cmd = cmd_back;
+        slot->last_cmd_valid = 1;
+        *out_lat = slot->last_cmd.target_lat;
+        *out_lon = slot->last_cmd.target_lon;
+        *out_alt = slot->last_cmd.target_alt;
+        *out_priority = slot->last_cmd.priority;
         return FC_RUNTIME_OK;
     }
 
@@ -734,6 +769,7 @@ int vmmu_ros2_bridge_step(uint32_t uav_id,
         if (rc != FC_RUNTIME_OK) {
             return rc;
         }
+        slot->last_state_tick = round_id;
 
         rc = fc_runtime_client_set_session(&g_ctx.client, slot->cmd_mem.session_id);
         if (rc != FC_RUNTIME_OK) {
@@ -745,10 +781,29 @@ int vmmu_ros2_bridge_step(uint32_t uav_id,
             return rc;
         }
 
-        *out_lat = cmd.target_lat;
-        *out_lon = cmd.target_lon;
-        *out_alt = cmd.target_alt;
-        *out_priority = cmd.priority;
+        if (cmd.uav_id != uav_id) {
+            return FC_RUNTIME_EINVAL;
+        }
+
+        /*
+         * Minimal cmd_seq guard:
+         * cmd.round_id serves as cmd_seq, older/duplicate command reuses last command.
+         */
+        if (slot->last_cmd_valid && cmd.round_id <= slot->last_cmd_seq) {
+            *out_lat = slot->last_cmd.target_lat;
+            *out_lon = slot->last_cmd.target_lon;
+            *out_alt = slot->last_cmd.target_alt;
+            *out_priority = slot->last_cmd.priority;
+            return FC_RUNTIME_OK;
+        }
+
+        slot->last_cmd_seq = cmd.round_id;
+        slot->last_cmd = cmd;
+        slot->last_cmd_valid = 1;
+        *out_lat = slot->last_cmd.target_lat;
+        *out_lon = slot->last_cmd.target_lon;
+        *out_alt = slot->last_cmd.target_alt;
+        *out_priority = slot->last_cmd.priority;
         return FC_RUNTIME_OK;
     }
 

@@ -83,6 +83,31 @@ VMMU 项目的目标是：在现有 SRv6/DPDK 生产转发体系上，构建一�
   - 切换 session 不得导致 `req_seq` 非法回退；
   - replay/late-replay/timeout 必须可观测（日志+指标）。
 
+### 6.2.1 最小语义防线（M0，必须）
+- `control/state` 分区：
+  - `state region` 只允许 edge runtime 写、云端读；
+  - `cmd region` 只允许云端控制器写、edge runtime 读。
+- `cmd_seq` 防重复：
+  - `cmd` 结构内必须携带单调序号（V1 复用 `round_id`）；
+  - edge 仅执行 `cmd_seq > last_cmd_seq` 的新命令。
+- `state_tick` 新鲜度：
+  - `state` 结构内必须携带状态 tick（V1 复用 `round_id`）；
+  - 云端仅以 `state_tick` 前进的状态推进本轮调度。
+
+## 6.3 云-edge 语义一致性约束（MUST，论文与工程共同基线）
+本项目当前阶段只要求“云端 API 语义与 edge runtime 执行语义一致”，不引入全局分布式内存一致性协议。
+- 语义范围：
+  - 仅保证单 `region_id + generation + session_id` 内的一致语义；
+  - 不要求跨 region、跨 UAV 的全局顺序一致性。
+- 四条强约束：
+  - `read-after-write`：同一 region 内 `write -> commit -> wait -> read` 必须可读到新值。
+  - `exactly-once effect（会话内）`：重复包/重放包不得导致状态二次污染。
+  - `isolation`：不同 UAV 的 region 必须互相隔离，互不覆盖。
+  - `bounded completion`：`wait` 必须在超时内成功或返回明确失败码，禁止悬空。
+- 责任边界：
+  - runtime 负责语义执行与防重放；
+  - 调度算法负责跨 UAV 的策略组合，不由 runtime 提供“全局一致性”。
+
 ## 7. 可靠性与流控要求
 - 采用滑动窗口模型，支持分批 ACK 与最终完成 ACK。
 - 发送端需实现超时重传、重试上限、退避策略。
@@ -145,3 +170,13 @@ VMMU 项目的目标是：在现有 SRv6/DPDK 生产转发体系上，构建一�
   - 观察 `BENCH_ITER idx=...` 每轮输出，确认是否出现错误攀升或时延漂移。
 - 回归门禁（建议）：
   - 若出现 `err_write_enotfound>0` 或 `err_write_ereplay>0`，判定回归失败，禁止合入主线。
+- 云-edge 语义一致性门禁（必须）：
+  - `read-after-write`：
+    - `bash scripts/test_100_region_correctness.sh`
+    - 通过条件：输出包含 `CHECK_PASS writer=17 observer=18`（写后读一致）。
+  - `exactly-once effect` 与 `bounded completion`：
+    - `bash scripts/test_policy_daemon_failclose.sh`
+    - 通过条件：输出包含 `FAILCLOSE_SUMMARY`，且出现 `freeze` 与 `unfreeze` 事件；无“假成功继续推进”。
+  - `isolation`：
+    - `bash scripts/test_100_region_correctness.sh`
+    - 通过条件：100 region 场景下无跨 region 污染告警，整体 `RESULT: OK`。
