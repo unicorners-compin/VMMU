@@ -15,7 +15,9 @@ UAVS="${UAVS:-4}"
 POLICY_LOOPS="${POLICY_LOOPS:-200}"
 POLICY_INTERVAL_MS="${POLICY_INTERVAL_MS:-100}"
 MAP_PATH="${MAP_PATH:-/home/zyren/VMMU/tmp/cloud_edge_map.csv}"
+BRIDGE_MAP_PATH="${BRIDGE_MAP_PATH:-/home/zyren/VMMU/tmp/cloud_edge_map_bridge.csv}"
 SESSION_ID="${SESSION_ID:-$(( ( ( $(date +%s) + RANDOM + RANDOM ) % 64535 ) + 1000 ))}"
+BRIDGE_SESSION_OFFSET="${BRIDGE_SESSION_OFFSET:-20000}"
 DPDK_PORT="${DPDK_PORT:-0}"
 DPDK_RXQ="${DPDK_RXQ:-0}"
 DPDK_TXQ="${DPDK_TXQ:-0}"
@@ -25,6 +27,7 @@ CLOUD_DPDK_EAL_ARGS="${CLOUD_DPDK_EAL_ARGS:---vdev=net_af_packet0,iface=eth1 --n
 BENCH_LCORE="${BENCH_LCORE:-1}"
 STABILITY_DURATION_SEC="${STABILITY_DURATION_SEC:-0}"
 STABILITY_CHECK_INTERVAL_SEC="${STABILITY_CHECK_INTERVAL_SEC:-30}"
+SWARM_COMMAND_TEMPLATE="${SWARM_COMMAND_TEMPLATE:-sleep 1000}"
 
 if [[ -n "${DOCKER:-}" ]]; then
   read -r -a DOCKER_CMD <<< "${DOCKER}"
@@ -155,15 +158,53 @@ if ! grep -q "RESULT: OK" /tmp/cloud_edge_region_bootstrap.log; then
   exit 1
 fi
 
+echo "[closed-loop] build bridge-only session map"
+python3 - "$MAP_PATH" "$BRIDGE_MAP_PATH" "$BRIDGE_SESSION_OFFSET" <<'PY'
+import csv
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+off = int(sys.argv[3])
+if off <= 0:
+    raise SystemExit("BRIDGE_SESSION_OFFSET must be > 0")
+
+rows = []
+with src.open("r", encoding="utf-8") as f:
+    for line in f:
+        if line.startswith("#") or not line.strip():
+            rows.append(line)
+            continue
+        parts = line.strip().split(",")
+        if len(parts) < 15:
+            rows.append(line)
+            continue
+        s = int(parts[2])
+        s2 = ((s + off - 1) % 65535) + 1
+        parts[2] = str(s2)
+        rows.append(",".join(parts) + "\n")
+
+dst.parent.mkdir(parents=True, exist_ok=True)
+with dst.open("w", encoding="utf-8") as f:
+    for r in rows:
+        f.write(r)
+PY
+
 echo "[closed-loop] start edge ros2 bridge in dpdk_remote mode"
 BRIDGE_MODE=dpdk_remote VMMU_DPDK_PORT=${DPDK_PORT} VMMU_DPDK_RXQ=${DPDK_RXQ} VMMU_DPDK_TXQ=${DPDK_TXQ} \
-VMMU_DPDK_DST_MAC=${EDGE_MAC} VMMU_DPDK_EAL_ARGS="${BRIDGE_DPDK_EAL_ARGS}" EDGE_RUNTIME_SESSION=${SESSION_ID} REMOTE_MAP_PATH=${MAP_PATH} \
+VMMU_DPDK_DST_MAC=${EDGE_MAC} VMMU_DPDK_EAL_ARGS="${BRIDGE_DPDK_EAL_ARGS}" EDGE_RUNTIME_SESSION=$(( ((SESSION_ID + BRIDGE_SESSION_OFFSET - 1) % 65535) + 1 )) REMOTE_MAP_PATH=${BRIDGE_MAP_PATH} \
+INSTANCE_COUNT=${UAVS} \
+SWARM_COMMAND_TEMPLATE="${SWARM_COMMAND_TEMPLATE}" \
 EDGE_CONTAINER="${EDGE_BRIDGE_CONTAINER}" bash scripts/cloud_edge_ros2_runtime_stack.sh start-edge >/dev/null
 sleep 1
 if ! "${DOCKER_CMD[@]}" exec "${EDGE_BRIDGE_CONTAINER}" bash -lc "pgrep -f '[v]mmu_runtime_bridge.py' >/dev/null 2>&1"; then
   echo "[closed-loop] FAIL: edge bridge not running" >&2
   dump_fail_logs
   exit 12
+fi
+if [[ "${SWARM_COMMAND_TEMPLATE}" == *"px4_sitl_default/bin/px4"* ]]; then
+  require_proc "${EDGE_BRIDGE_CONTAINER}" "px4_sitl_default/bin/px4" "px4 sitl"
 fi
 
 echo "[closed-loop] start cloud policy daemon (dpdk)"

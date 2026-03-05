@@ -26,6 +26,7 @@ HOST_ETC_ALTERNATIVES="${HOST_ETC_ALTERNATIVES:-/etc/alternatives}"
 INSTANCE_COUNT="${INSTANCE_COUNT:-4}"
 PUBLISH_HZ="${PUBLISH_HZ:-5}"
 TOTAL_CORES="${TOTAL_CORES:-4}"
+SWARM_COMMAND_TEMPLATE="${SWARM_COMMAND_TEMPLATE:-sleep 1000}"
 BRIDGE_MODE="${BRIDGE_MODE:-dpdk_remote}"
 VMMU_DPDK_PORT="${VMMU_DPDK_PORT:-0}"
 VMMU_DPDK_RXQ="${VMMU_DPDK_RXQ:-0}"
@@ -181,7 +182,7 @@ start_edge() {
       -p output_topic:=/swarm/state_raw \
       -p mission_follow_enabled:=true \
       -p mission_topic:=/swarm/mission_targets_vmmu \
-      -p command_template:='sleep 1000' >/tmp/swarm_manager_vmmu_runtime.log 2>&1 &
+      -p command_template:='${SWARM_COMMAND_TEMPLATE}' >/tmp/swarm_manager_vmmu_runtime.log 2>&1 &
     nohup python3 '${EDGE_APP_DIR}/scripts/vmmu_runtime_bridge.py' --ros-args \
       -p input_topic:=/swarm/state_raw \
       -p output_topic:=/swarm/mission_targets_vmmu \

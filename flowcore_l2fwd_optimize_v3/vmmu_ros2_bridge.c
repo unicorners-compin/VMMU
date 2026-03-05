@@ -726,11 +726,19 @@ int vmmu_ros2_bridge_step(uint32_t uav_id,
         st.vz = vz;
         st.battery = battery;
 
+        rc = fc_runtime_client_set_session(&g_ctx.client, slot->state_mem.session_id);
+        if (rc != FC_RUNTIME_OK) {
+            return rc;
+        }
         rc = fc_runtime_client_remote_write(&g_ctx.client, &slot->state_mem, (const uint8_t *)&st, (uint32_t)sizeof(st));
         if (rc != FC_RUNTIME_OK) {
             return rc;
         }
 
+        rc = fc_runtime_client_set_session(&g_ctx.client, slot->cmd_mem.session_id);
+        if (rc != FC_RUNTIME_OK) {
+            return rc;
+        }
         memset(&cmd, 0, sizeof(cmd));
         rc = fc_runtime_client_remote_read(&g_ctx.client, &slot->cmd_mem, 0, (uint32_t)sizeof(cmd), (uint8_t *)&cmd);
         if (rc != FC_RUNTIME_OK) {
