@@ -318,7 +318,9 @@ int main(int argc, char **argv)
     uint32_t *probe_success = NULL;
     uint32_t frozen_uav = 0;
     const char *metrics_path = getenv("POLICY_METRICS_PATH");
+    const char *events_path = getenv("POLICY_EVENTS_PATH");
     FILE *metrics_fp = NULL;
+    FILE *events_fp = NULL;
 
     if (argc > 1) {
         edge_ip = argv[1];
@@ -424,6 +426,12 @@ int main(int argc, char **argv)
             fflush(metrics_fp);
         }
     }
+    if (events_path && events_path[0] != '\0') {
+        events_fp = fopen(events_path, "w");
+        if (!events_fp) {
+            perror("fopen POLICY_EVENTS_PATH");
+        }
+    }
     if (parse_u32_env("POLICY_FAILCLOSE_THRESHOLD", &fail_threshold, 3) != 0 ||
         parse_u32_env("POLICY_FAILCLOSE_PROBE_INTERVAL", &probe_interval, 2) != 0 ||
         parse_u32_env("POLICY_FAILCLOSE_UNFREEZE_SUCCESSES", &unfreeze_successes, 1) != 0 ||
@@ -509,6 +517,21 @@ int main(int argc, char **argv)
                     }
                     unfreeze_events++;
                     printf("FAILCLOSE_EVENT unfreeze uav=%u round=%u\n", rows[i].uav_id, round);
+                    if (events_fp) {
+                        fprintf(events_fp,
+                                "{\"type\":\"failclose_unfreeze\",\"uav_id\":%u,\"round\":%u,\"consec_fail\":0,"
+                                "\"ok_writes\":%" PRIu64 ",\"read_err\":%" PRIu64 ",\"write_err\":%" PRIu64 ","
+                                "\"frozen_uav\":%u,\"probe_attempts\":%" PRIu64 ",\"probe_ok\":%" PRIu64 "}\n",
+                                rows[i].uav_id,
+                                round,
+                                ok_writes,
+                                read_err,
+                                write_err,
+                                frozen_uav,
+                                probe_attempts,
+                                probe_ok);
+                        fflush(events_fp);
+                    }
                 }
             } else {
                 probe_success[i] = 0;
@@ -526,6 +549,22 @@ maybe_freeze:
                        rows[i].uav_id,
                        round,
                        consecutive_fail[i]);
+                if (events_fp) {
+                    fprintf(events_fp,
+                            "{\"type\":\"failclose_freeze\",\"uav_id\":%u,\"round\":%u,\"consec_fail\":%u,"
+                            "\"ok_writes\":%" PRIu64 ",\"read_err\":%" PRIu64 ",\"write_err\":%" PRIu64 ","
+                            "\"frozen_uav\":%u,\"probe_attempts\":%" PRIu64 ",\"probe_ok\":%" PRIu64 "}\n",
+                            rows[i].uav_id,
+                            round,
+                            consecutive_fail[i],
+                            ok_writes,
+                            read_err,
+                            write_err,
+                            frozen_uav,
+                            probe_attempts,
+                            probe_ok);
+                    fflush(events_fp);
+                }
             }
         }
 
@@ -562,6 +601,25 @@ maybe_freeze:
                         probe_ok);
                 fflush(metrics_fp);
             }
+            if (events_fp) {
+                fprintf(events_fp,
+                        "{\"type\":\"progress\",\"round\":%u,\"ok_writes\":%" PRIu64
+                        ",\"read_err\":%" PRIu64 ",\"write_err\":%" PRIu64
+                        ",\"frozen_uav\":%u,\"frozen_skip\":%" PRIu64
+                        ",\"freeze_events\":%" PRIu64 ",\"unfreeze_events\":%" PRIu64
+                        ",\"probe_attempts\":%" PRIu64 ",\"probe_ok\":%" PRIu64 "}\n",
+                        round,
+                        ok_writes,
+                        read_err,
+                        write_err,
+                        frozen_uav,
+                        frozen_skip,
+                        freeze_events,
+                        unfreeze_events,
+                        probe_attempts,
+                        probe_ok);
+                fflush(events_fp);
+            }
         }
         usleep(interval_ms * 1000u);
     }
@@ -595,6 +653,26 @@ maybe_freeze:
                 probe_ok);
         fflush(metrics_fp);
         fclose(metrics_fp);
+    }
+    if (events_fp) {
+        fprintf(events_fp,
+                "{\"type\":\"summary\",\"round\":%u,\"ok_writes\":%" PRIu64
+                ",\"read_err\":%" PRIu64 ",\"write_err\":%" PRIu64
+                ",\"frozen_uav\":%u,\"frozen_skip\":%" PRIu64
+                ",\"freeze_events\":%" PRIu64 ",\"unfreeze_events\":%" PRIu64
+                ",\"probe_attempts\":%" PRIu64 ",\"probe_ok\":%" PRIu64 "}\n",
+                loops,
+                ok_writes,
+                read_err,
+                write_err,
+                frozen_uav,
+                frozen_skip,
+                freeze_events,
+                unfreeze_events,
+                probe_attempts,
+                probe_ok);
+        fflush(events_fp);
+        fclose(events_fp);
     }
     free(frozen);
     free(consecutive_fail);
