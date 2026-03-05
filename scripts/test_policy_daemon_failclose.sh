@@ -26,6 +26,7 @@ UNFREEZE_SUCCESSES="${UNFREEZE_SUCCESSES:-1}"
 INJECT_UAV_ID="${INJECT_UAV_ID:-7}"
 INJECT_FROM_ROUND="${INJECT_FROM_ROUND:-1}"
 INJECT_UNTIL_ROUND="${INJECT_UNTIL_ROUND:-3}"
+METRICS_PATH_IN_CONTAINER="${METRICS_PATH_IN_CONTAINER:-/tmp/policy_failclose_metrics.csv}"
 
 if [[ -n "${DOCKER:-}" ]]; then
   read -r -a DOCKER_CMD <<< "${DOCKER}"
@@ -111,11 +112,16 @@ echo "[policy-failclose] run policy daemon with fail-close injection"
     POLICY_FAILCLOSE_UNFREEZE_SUCCESSES=${UNFREEZE_SUCCESSES} \
     POLICY_FAILCLOSE_INJECT_UAV_ID=${INJECT_UAV_ID} POLICY_FAILCLOSE_INJECT_FROM_ROUND=${INJECT_FROM_ROUND} \
     POLICY_FAILCLOSE_INJECT_UNTIL_ROUND=${INJECT_UNTIL_ROUND} \
+    POLICY_METRICS_PATH=${METRICS_PATH_IN_CONTAINER} \
     /tmp/cloud_vmmu_policy_daemon ${EDGE_IP} 39090 ${MAP_PATH} ${LOOPS} ${INTERVAL_MS}
 " | tee /tmp/policy_failclose_daemon.log
 
 grep -q "FAILCLOSE_EVENT freeze uav=${INJECT_UAV_ID}" /tmp/policy_failclose_daemon.log
 grep -q "FAILCLOSE_EVENT unfreeze uav=${INJECT_UAV_ID}" /tmp/policy_failclose_daemon.log
 grep -q "RESULT: OK" /tmp/policy_failclose_daemon.log
+
+"${DOCKER_CMD[@]}" exec "${CLOUD_CONTAINER}" bash -lc "cat ${METRICS_PATH_IN_CONTAINER}" > /tmp/policy_failclose_metrics.csv
+grep -q "^phase,round,ok_writes,read_err,write_err,frozen_uav,frozen_skip,freeze_events,unfreeze_events,probe_attempts,probe_ok$" /tmp/policy_failclose_metrics.csv
+grep -q "^summary," /tmp/policy_failclose_metrics.csv
 
 echo "[policy-failclose] PASS"

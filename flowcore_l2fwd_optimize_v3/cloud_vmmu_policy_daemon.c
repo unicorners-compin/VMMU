@@ -317,6 +317,8 @@ int main(int argc, char **argv)
     uint32_t *consecutive_fail = NULL;
     uint32_t *probe_success = NULL;
     uint32_t frozen_uav = 0;
+    const char *metrics_path = getenv("POLICY_METRICS_PATH");
+    FILE *metrics_fp = NULL;
 
     if (argc > 1) {
         edge_ip = argv[1];
@@ -411,6 +413,16 @@ int main(int argc, char **argv)
     if (load_map(map_path, rows, &n) != 0 || n == 0) {
         printf("FAIL: load_map path=%s\n", map_path);
         return 5;
+    }
+    if (metrics_path && metrics_path[0] != '\0') {
+        metrics_fp = fopen(metrics_path, "w");
+        if (!metrics_fp) {
+            perror("fopen POLICY_METRICS_PATH");
+        } else {
+            fprintf(metrics_fp,
+                    "phase,round,ok_writes,read_err,write_err,frozen_uav,frozen_skip,freeze_events,unfreeze_events,probe_attempts,probe_ok\n");
+            fflush(metrics_fp);
+        }
     }
     if (parse_u32_env("POLICY_FAILCLOSE_THRESHOLD", &fail_threshold, 3) != 0 ||
         parse_u32_env("POLICY_FAILCLOSE_PROBE_INTERVAL", &probe_interval, 2) != 0 ||
@@ -535,6 +547,21 @@ maybe_freeze:
                    probe_attempts,
                    probe_ok);
             fflush(stdout);
+            if (metrics_fp) {
+                fprintf(metrics_fp,
+                        "progress,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+                        round,
+                        ok_writes,
+                        read_err,
+                        write_err,
+                        frozen_uav,
+                        frozen_skip,
+                        freeze_events,
+                        unfreeze_events,
+                        probe_attempts,
+                        probe_ok);
+                fflush(metrics_fp);
+            }
         }
         usleep(interval_ms * 1000u);
     }
@@ -553,6 +580,22 @@ maybe_freeze:
     printf("METRIC unfreeze_events=%" PRIu64 "\n", unfreeze_events);
     printf("METRIC probe_attempts=%" PRIu64 "\n", probe_attempts);
     printf("METRIC probe_ok=%" PRIu64 "\n", probe_ok);
+    if (metrics_fp) {
+        fprintf(metrics_fp,
+                "summary,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+                loops,
+                ok_writes,
+                read_err,
+                write_err,
+                frozen_uav,
+                frozen_skip,
+                freeze_events,
+                unfreeze_events,
+                probe_attempts,
+                probe_ok);
+        fflush(metrics_fp);
+        fclose(metrics_fp);
+    }
     free(frozen);
     free(consecutive_fail);
     free(probe_success);
