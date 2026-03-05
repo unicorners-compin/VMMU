@@ -129,9 +129,15 @@ int main(int argc, char **argv)
     uint16_t rxq = 0;
     uint16_t txq = 0;
     uint16_t ether_type = FC_RUNTIME_DPDK_DEFAULT_ETHER_TYPE;
-    size_t heap_bytes = 64ULL * 1024ULL * 1024ULL;
+    size_t heap_candidates[] = {
+        64ULL * 1024ULL * 1024ULL,
+        16ULL * 1024ULL * 1024ULL,
+        4ULL * 1024ULL * 1024ULL,
+        1ULL * 1024ULL * 1024ULL
+    };
     struct rte_mempool *mp = NULL;
     struct rte_ether_addr dst_mac;
+    struct rte_ether_addr local_mac;
     struct rte_mbuf *pkts[32];
     uint64_t rx_ok = 0, tx_ok = 0, rx_drop = 0;
     int err;
@@ -184,10 +190,20 @@ int main(int argc, char **argv)
         printf("FAIL: setup_port err=%d\n", err);
         return 5;
     }
+    rte_eth_macaddr_get(port, &local_mac);
 
-    if (fc_runtime_init(heap_bytes, 0) != 0) {
-        printf("FAIL: fc_runtime_init\n");
-        return 6;
+    {
+        int inited = 0;
+        for (uint32_t i = 0; i < (uint32_t)(sizeof(heap_candidates) / sizeof(heap_candidates[0])); i++) {
+            if (fc_runtime_init(heap_candidates[i], 0) == 0) {
+                inited = 1;
+                break;
+            }
+        }
+        if (!inited) {
+            printf("FAIL: fc_runtime_init\n");
+            return 6;
+        }
     }
 
     signal(SIGINT, on_sigint);
@@ -217,6 +233,10 @@ int main(int argc, char **argv)
                 rte_pktmbuf_free(m);
                 continue;
             }
+            if (!rte_is_same_ether_addr(&eth->dst_addr, &local_mac)) {
+                rte_pktmbuf_free(m);
+                continue;
+            }
             plen = (uint16_t)(rte_pktmbuf_pkt_len(m) - sizeof(*eth));
             if (plen != FC_RUNTIME_PAYLOAD_LEN) {
                 rte_pktmbuf_free(m);
@@ -233,7 +253,7 @@ int main(int argc, char **argv)
             should_reply = fc_runtime_handle(data + sizeof(*eth), FC_RUNTIME_PAYLOAD_LEN);
             if (should_reply) {
                 struct rte_ether_addr src = eth->src_addr;
-                eth->src_addr = dst_mac;
+                eth->src_addr = local_mac;
                 eth->dst_addr = src;
                 if (rte_eth_tx_burst(port, txq, &m, 1) == 1) {
                     tx_ok++;

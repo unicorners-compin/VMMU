@@ -4,18 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-TX_CONTAINER="${TX_CONTAINER:-vmmu-tx}"
-RX_CONTAINER="${RX_CONTAINER:-vmmu-rx}"
-RX_IP="${RX_IP:-10.77.0.11}"
-DURATION="${DURATION:-8}"
-ACK_WINDOWS="${ACK_WINDOWS:-16}"
+DURATION_SEC="${DURATION_SEC:-120}"
+CHECK_INTERVAL_SEC="${CHECK_INTERVAL_SEC:-20}"
 REPORT_DIR="${REPORT_DIR:-/tmp/vmmu_runtime_smoke}"
 
-DOCKER=docker \
-TX_CONTAINER="${TX_CONTAINER}" \
-RX_CONTAINER="${RX_CONTAINER}" \
-RX_IP="${RX_IP}" \
-DURATION="${DURATION}" \
-ACK_WINDOWS="${ACK_WINDOWS}" \
+DURATION_SEC="${DURATION_SEC}" \
+CHECK_INTERVAL_SEC="${CHECK_INTERVAL_SEC}" \
 REPORT_DIR="${REPORT_DIR}" \
-bash scripts/runtime_stability_10min.sh
+bash scripts/runtime_stability_30min_dpdk.sh

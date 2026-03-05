@@ -56,6 +56,33 @@ VMMU 项目的目标是：在现有 SRv6/DPDK 生产转发体系上，构建一�
 - write 支持乱序与重复包，接收端必须去重。
 - 只有“区域全部分块写齐”才允许发 `complete ack`。
 
+## 6.1 不可违背约束（MUST）
+- 云端与 edge 的主数据通道必须采用 DPDK 数据面实现（`rte_eth_rx_burst/tx_burst` 等），不得以内核 UDP/TCP socket 通道作为主路径。
+- `ip:port` 只允许出现在调试/兼容工具链，不得作为论文主结果、主分支默认链路或生产基线链路。
+- 云端控制算法接口层只面向 `vmmu_read/vmmu_write/...` 语义，不将“端口配置”作为算法正确性的前提条件。
+- 若存在 socket 化实现，必须在文档与评测中明确标记为 `legacy/debug path`，并与 `dpdk-mainline path` 严格区分。
+
+## 6.2 工程语义子集（V1，当前基线）
+为避免“全局一致性”理论过早扩张，当前主线采用以下可落地语义：
+- 单写者模型：
+  - 每个 `uav.cmd region` 仅允许一个控制器写入（single-writer）。
+  - 多写者仲裁（优先级/租约）不属于 V1 必做项。
+- 单调版本模型：
+  - 命令载荷至少包含 `round_id`（后续可扩展 `epoch, round_id`）。
+  - runtime 只接受“更新版本”，旧版本视为过期，不得覆盖新状态。
+- 成功判定模型：
+  - 一次 `vmmu_write` 成功必须同时满足：
+    1. runtime 返回 ACK（协议成功）；
+    2. 回读版本匹配（数据成功）。
+  - 仅收到本地发送成功，不得判定为业务成功。
+- 失败关闭（fail-close）模型：
+  - 连续超时/错误超过阈值时，必须停止继续下发该 UAV 新指令，并上报错误。
+  - 禁止“假设成功继续推进”的 fail-open 行为。
+- 会话与重放模型：
+  - `session_id` 必须在同一测试拓扑下可追踪且稳定；
+  - 切换 session 不得导致 `req_seq` 非法回退；
+  - replay/late-replay/timeout 必须可观测（日志+指标）。
+
 ## 7. 可靠性与流控要求
 - 采用滑动窗口模型，支持分批 ACK 与最终完成 ACK。
 - 发送端需实现超时重传、重试上限、退避策略。
@@ -102,3 +129,19 @@ VMMU 项目的目标是：在现有 SRv6/DPDK 生产转发体系上，构建一�
 - 故障注入测试通过。
 - 安全检查项通过。
 - 发布文档、回滚方案与值班手册齐备。
+
+## 13. 正确性验收清单（命令级，V1）
+以下命令为当前主线“正确性与完备性”最小验收集：
+- 基础正确性（100 UAV / 100 region）：
+  - `bash scripts/test_100_region_correctness.sh`
+  - 通过条件：输出包含 `RESULT: OK`、`CHECK_PASS writer=17 observer=18`、`[test100] PASS`。
+- 时延与速率基线（短跑）：
+  - `BENCH_ITER=12 bash scripts/test_100_region_correctness.sh`
+  - 通过条件：输出 `BENCH_SUMMARY` 且 `pair_err=0`。
+- 时延与速率基线（长跑）：
+  - `BENCH_ITER=30 bash scripts/test_100_region_correctness.sh`
+  - 通过条件：`pair_err=0`，并记录 `latency_us_p50/p95/p99` 与 `op_per_sec`。
+- 退化定位（按轮次曲线）：
+  - 观察 `BENCH_ITER idx=...` 每轮输出，确认是否出现错误攀升或时延漂移。
+- 回归门禁（建议）：
+  - 若出现 `err_write_enotfound>0` 或 `err_write_ereplay>0`，判定回归失败，禁止合入主线。
