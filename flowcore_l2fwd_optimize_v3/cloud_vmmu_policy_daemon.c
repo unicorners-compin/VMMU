@@ -4,6 +4,7 @@
 #include <rte_ether.h>
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +59,26 @@ static int parse_u16_env(const char *name, uint16_t *out, uint16_t defval)
         return -1;
     }
     *out = (uint16_t)n;
+    return 0;
+}
+
+static int parse_u32_env(const char *name, uint32_t *out, uint32_t defval)
+{
+    const char *v = getenv(name);
+    char *end = NULL;
+    unsigned long n;
+    if (!out) {
+        return -1;
+    }
+    if (!v || v[0] == '\0') {
+        *out = defval;
+        return 0;
+    }
+    n = strtoul(v, &end, 0);
+    if (!end || *end != '\0' || n > 0xfffffffful) {
+        return -1;
+    }
+    *out = (uint32_t)n;
     return 0;
 }
 
@@ -278,7 +299,24 @@ int main(int argc, char **argv)
     map_row_t rows[MAX_UAV];
     uint32_t n = 0;
     uint64_t ok_writes = 0;
+    uint64_t read_err = 0;
+    uint64_t write_err = 0;
+    uint64_t frozen_skip = 0;
+    uint64_t freeze_events = 0;
+    uint64_t unfreeze_events = 0;
+    uint64_t probe_attempts = 0;
+    uint64_t probe_ok = 0;
     int rc = 0;
+    uint32_t fail_threshold = 3;
+    uint32_t probe_interval = 2;
+    uint32_t unfreeze_successes = 1;
+    uint32_t inject_uav = 0xffffffffu;
+    uint32_t inject_from_round = 0xffffffffu;
+    uint32_t inject_until_round = 0xffffffffu;
+    uint8_t *frozen = NULL;
+    uint32_t *consecutive_fail = NULL;
+    uint32_t *probe_success = NULL;
+    uint32_t frozen_uav = 0;
 
     if (argc > 1) {
         edge_ip = argv[1];
@@ -374,27 +412,128 @@ int main(int argc, char **argv)
         printf("FAIL: load_map path=%s\n", map_path);
         return 5;
     }
+    if (parse_u32_env("POLICY_FAILCLOSE_THRESHOLD", &fail_threshold, 3) != 0 ||
+        parse_u32_env("POLICY_FAILCLOSE_PROBE_INTERVAL", &probe_interval, 2) != 0 ||
+        parse_u32_env("POLICY_FAILCLOSE_UNFREEZE_SUCCESSES", &unfreeze_successes, 1) != 0 ||
+        parse_u32_env("POLICY_FAILCLOSE_INJECT_UAV_ID", &inject_uav, 0xffffffffu) != 0 ||
+        parse_u32_env("POLICY_FAILCLOSE_INJECT_FROM_ROUND", &inject_from_round, 0xffffffffu) != 0 ||
+        parse_u32_env("POLICY_FAILCLOSE_INJECT_UNTIL_ROUND", &inject_until_round, 0xffffffffu) != 0) {
+        printf("FAIL: invalid POLICY_FAILCLOSE_* env\n");
+        return 9;
+    }
+    if (fail_threshold == 0 || probe_interval == 0 || unfreeze_successes == 0) {
+        printf("FAIL: POLICY_FAILCLOSE_* must be > 0\n");
+        return 9;
+    }
+    frozen = (uint8_t *)calloc((size_t)n, 1);
+    consecutive_fail = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
+    probe_success = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
+    if (!frozen || !consecutive_fail || !probe_success) {
+        free(frozen);
+        free(consecutive_fail);
+        free(probe_success);
+        printf("FAIL: no memory for fail-close state\n");
+        return 10;
+    }
 
     for (uint32_t round = 0; round < loops; round++) {
         for (uint32_t i = 0; i < n; i++) {
             uav_state_t s;
             uav_cmd_t c;
+            int read_rc;
+            int write_rc;
+
+            if (frozen[i]) {
+                if ((round % probe_interval) != 0) {
+                    frozen_skip++;
+                    continue;
+                }
+                probe_attempts++;
+            }
+
+            rc = fc_runtime_client_set_session(&client, rows[i].state.session_id);
+            if (rc != FC_RUNTIME_OK) {
+                read_err++;
+                consecutive_fail[i]++;
+                goto maybe_freeze;
+            }
 
             memset(&s, 0, sizeof(s));
-            rc = fc_runtime_client_remote_read(&client, &rows[i].state, 0, (uint32_t)sizeof(s), (uint8_t *)&s);
-            if (rc != FC_RUNTIME_OK) {
-                continue;
+            read_rc = fc_runtime_client_remote_read(&client, &rows[i].state, 0, (uint32_t)sizeof(s), (uint8_t *)&s);
+            if (read_rc != FC_RUNTIME_OK) {
+                read_err++;
+                consecutive_fail[i]++;
+                goto maybe_freeze;
             }
             calc_cmd(&s, &c);
-            rc = fc_runtime_client_remote_write(&client, &rows[i].cmd, (const uint8_t *)&c, (uint32_t)sizeof(c));
+            rc = fc_runtime_client_set_session(&client, rows[i].cmd.session_id);
             if (rc != FC_RUNTIME_OK) {
-                continue;
+                write_err++;
+                consecutive_fail[i]++;
+                goto maybe_freeze;
+            }
+            if (rows[i].uav_id == inject_uav &&
+                round >= inject_from_round &&
+                (inject_until_round == 0xffffffffu || round <= inject_until_round)) {
+                write_rc = FC_RUNTIME_ENOTFOUND;
+            } else {
+                write_rc = fc_runtime_client_remote_write(&client, &rows[i].cmd, (const uint8_t *)&c, (uint32_t)sizeof(c));
+            }
+            if (write_rc != FC_RUNTIME_OK) {
+                write_err++;
+                consecutive_fail[i]++;
+                goto maybe_freeze;
+            }
+
+            consecutive_fail[i] = 0;
+            if (frozen[i]) {
+                probe_success[i]++;
+                probe_ok++;
+                if (probe_success[i] >= unfreeze_successes) {
+                    frozen[i] = 0;
+                    probe_success[i] = 0;
+                    if (frozen_uav > 0) {
+                        frozen_uav--;
+                    }
+                    unfreeze_events++;
+                    printf("FAILCLOSE_EVENT unfreeze uav=%u round=%u\n", rows[i].uav_id, round);
+                }
+            } else {
+                probe_success[i] = 0;
             }
             ok_writes++;
+            continue;
+
+maybe_freeze:
+            probe_success[i] = 0;
+            if (!frozen[i] && consecutive_fail[i] >= fail_threshold) {
+                frozen[i] = 1;
+                frozen_uav++;
+                freeze_events++;
+                printf("FAILCLOSE_EVENT freeze uav=%u round=%u consec_fail=%u\n",
+                       rows[i].uav_id,
+                       round,
+                       consecutive_fail[i]);
+            }
         }
 
         if ((round % 20u) == 0) {
-            printf("progress: round=%u/%u ok_writes=%lu\n", round, loops, (unsigned long)ok_writes);
+            printf("progress: round=%u/%u ok_writes=%" PRIu64
+                   " read_err=%" PRIu64 " write_err=%" PRIu64
+                   " frozen_uav=%u frozen_skip=%" PRIu64
+                   " freeze_events=%" PRIu64 " unfreeze_events=%" PRIu64
+                   " probe_attempts=%" PRIu64 " probe_ok=%" PRIu64 "\n",
+                   round,
+                   loops,
+                   ok_writes,
+                   read_err,
+                   write_err,
+                   frozen_uav,
+                   frozen_skip,
+                   freeze_events,
+                   unfreeze_events,
+                   probe_attempts,
+                   probe_ok);
             fflush(stdout);
         }
         usleep(interval_ms * 1000u);
@@ -405,7 +544,18 @@ int main(int argc, char **argv)
     printf("METRIC map_path=%s\n", map_path);
     printf("METRIC uav_count=%u\n", n);
     printf("METRIC loops=%u\n", loops);
-    printf("METRIC ok_writes=%lu\n", (unsigned long)ok_writes);
+    printf("METRIC ok_writes=%" PRIu64 "\n", ok_writes);
+    printf("METRIC read_err=%" PRIu64 "\n", read_err);
+    printf("METRIC write_err=%" PRIu64 "\n", write_err);
+    printf("METRIC frozen_uav=%u\n", frozen_uav);
+    printf("METRIC frozen_skip=%" PRIu64 "\n", frozen_skip);
+    printf("METRIC freeze_events=%" PRIu64 "\n", freeze_events);
+    printf("METRIC unfreeze_events=%" PRIu64 "\n", unfreeze_events);
+    printf("METRIC probe_attempts=%" PRIu64 "\n", probe_attempts);
+    printf("METRIC probe_ok=%" PRIu64 "\n", probe_ok);
+    free(frozen);
+    free(consecutive_fail);
+    free(probe_success);
     if (use_dpdk) {
         uint16_t port;
         if (parse_u16_env("VMMU_DPDK_PORT", &port, 0) == 0) {
