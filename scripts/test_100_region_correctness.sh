@@ -132,4 +132,35 @@ echo "[test100] isolation check (single process write-read-check)"
 
 grep -q "CHECK_PASS writer=17 observer=18" /tmp/test100_check1718.log
 
+BENCH_ITER="${BENCH_ITER:-30}"
+BENCH_ROUND_BASE="${BENCH_ROUND_BASE:-20000}"
+echo "[test100] latency+rate benchmark all uavs iterations=${BENCH_ITER}"
+"${DOCKER_CMD[@]}" exec "${CLOUD_CONTAINER}" bash -lc "
+  set -euo pipefail
+  env LD_LIBRARY_PATH=/usr/local/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-} \
+    VMMU_DPDK_PORT=${DPDK_PORT} VMMU_DPDK_RXQ=${DPDK_RXQ} VMMU_DPDK_TXQ=${DPDK_TXQ} \
+    VMMU_DPDK_DST_MAC=${EDGE_MAC} VMMU_DPDK_EAL_ARGS='${CLOUD_DPDK_EAL_ARGS}' BENCH_LCORE=${BENCH_LCORE} \
+    /tmp/cloud_vmmu_batch_api ${EDGE_IP} 39090 ${MAP_PATH} bench-cmd-rw all ${BENCH_ITER} ${BENCH_ROUND_BASE}
+" | tee /tmp/test100_bench.log
+
+grep -q "BENCH_SUMMARY" /tmp/test100_bench.log
+
+FAILCLOSE_ITER="${FAILCLOSE_ITER:-6}"
+FAILCLOSE_ROUND_BASE="${FAILCLOSE_ROUND_BASE:-50000}"
+FAILCLOSE_THRESHOLD="${FAILCLOSE_THRESHOLD:-3}"
+FAILCLOSE_UAV_ID="${FAILCLOSE_UAV_ID:-17}"
+FAILCLOSE_INJECT_FROM_ITER="${FAILCLOSE_INJECT_FROM_ITER:-1}"
+echo "[test100] fail-close drill uav=${FAILCLOSE_UAV_ID} iter=${FAILCLOSE_ITER} threshold=${FAILCLOSE_THRESHOLD}"
+"${DOCKER_CMD[@]}" exec "${CLOUD_CONTAINER}" bash -lc "
+  set -euo pipefail
+  env LD_LIBRARY_PATH=/usr/local/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-} \
+    VMMU_DPDK_PORT=${DPDK_PORT} VMMU_DPDK_RXQ=${DPDK_RXQ} VMMU_DPDK_TXQ=${DPDK_TXQ} \
+    VMMU_DPDK_DST_MAC=${EDGE_MAC} VMMU_DPDK_EAL_ARGS='${CLOUD_DPDK_EAL_ARGS}' BENCH_LCORE=${BENCH_LCORE} \
+    FAILCLOSE_INJECT_UAV_ID=${FAILCLOSE_UAV_ID} FAILCLOSE_INJECT_FROM_ITER=${FAILCLOSE_INJECT_FROM_ITER} \
+    /tmp/cloud_vmmu_batch_api ${EDGE_IP} 39090 ${MAP_PATH} bench-cmd-rw-failclose all ${FAILCLOSE_ITER} ${FAILCLOSE_ROUND_BASE} ${FAILCLOSE_THRESHOLD}
+" | tee /tmp/test100_failclose.log
+
+grep -q "FAILCLOSE_EVENT freeze uav=${FAILCLOSE_UAV_ID}" /tmp/test100_failclose.log
+grep -q "FAILCLOSE_SUMMARY" /tmp/test100_failclose.log
+
 echo "[test100] PASS"

@@ -61,6 +61,24 @@ static int parse_u16_env(const char *name, uint16_t *out, uint16_t defval)
     return 0;
 }
 
+static int parse_u32_env(const char *name, uint32_t *out, uint32_t defval)
+{
+    const char *v = getenv(name);
+    char *end = NULL;
+    unsigned long n;
+    if (!out)
+        return -1;
+    if (!v || v[0] == '\0') {
+        *out = defval;
+        return 0;
+    }
+    n = strtoul(v, &end, 0);
+    if (!end || *end != '\0' || n > 0xfffffffful)
+        return -1;
+    *out = (uint32_t)n;
+    return 0;
+}
+
 static int parse_mac_env(const char *name, struct rte_ether_addr *out)
 {
     const char *v = getenv(name);
@@ -306,6 +324,7 @@ static void usage(const char *prog)
     printf("  %s <edge_ip> <edge_port> <map_csv> write-cmd  <uav_list|all> <lat> <lon> <alt> <speed> <round_id>\n", prog);
     printf("  %s <edge_ip> <edge_port> <map_csv> write-read-check <writer_uav_id> <observer_uav_id> <lat> <lon> <alt> <speed> <round_id>\n", prog);
     printf("  %s <edge_ip> <edge_port> <map_csv> bench-cmd-rw <uav_list|all> <iterations> <round_base>\n", prog);
+    printf("  %s <edge_ip> <edge_port> <map_csv> bench-cmd-rw-failclose <uav_list|all> <iterations> <round_base> <fail_threshold>\n", prog);
 }
 
 int main(int argc, char **argv)
@@ -807,6 +826,227 @@ int main(int argc, char **argv)
                elapsed_s);
         free(iter_lat_us);
         free(lat_us);
+    } else if (strcmp(op, "bench-cmd-rw-failclose") == 0) {
+        uint32_t iterations, round_base, fail_threshold;
+        uint32_t inject_uav = 0xffffffffu;
+        uint32_t inject_from_iter = 0xffffffffu;
+        uint64_t t_all0, t_all1;
+        uint64_t *lat_us = NULL;
+        uint64_t *iter_lat_us = NULL;
+        uint32_t *consecutive_fail = NULL;
+        uint8_t *frozen = NULL;
+        uint64_t lat_count = 0;
+        uint64_t lat_cap;
+        uint64_t pair_ok = 0;
+        uint64_t pair_err = 0;
+        uint64_t op_ok = 0;
+        uint64_t lat_sum = 0;
+        uint64_t freeze_events = 0;
+        uint64_t frozen_uav = 0;
+        uint64_t skipped_frozen = 0;
+        uint64_t p50, p95, p99;
+        double elapsed_s, pair_rate, op_rate;
+
+        if (argc < 9) {
+            usage(argv[0]);
+            return 11;
+        }
+        iterations = (uint32_t)strtoul(argv[6], NULL, 10);
+        round_base = (uint32_t)strtoul(argv[7], NULL, 10);
+        fail_threshold = (uint32_t)strtoul(argv[8], NULL, 10);
+        if (iterations == 0 || sel_n == 0 || fail_threshold == 0) {
+            printf("FAIL: iterations/selected/fail_threshold must be > 0\n");
+            return 25;
+        }
+        if (parse_u32_env("FAILCLOSE_INJECT_UAV_ID", &inject_uav, 0xffffffffu) != 0 ||
+            parse_u32_env("FAILCLOSE_INJECT_FROM_ITER", &inject_from_iter, 0xffffffffu) != 0) {
+            printf("FAIL: invalid FAILCLOSE_INJECT_UAV_ID/FAILCLOSE_INJECT_FROM_ITER\n");
+            return 26;
+        }
+
+        lat_cap = (uint64_t)iterations * (uint64_t)sel_n;
+        lat_us = (uint64_t *)calloc((size_t)lat_cap, sizeof(uint64_t));
+        consecutive_fail = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
+        frozen = (uint8_t *)calloc((size_t)n, 1);
+        if (!lat_us || !consecutive_fail || !frozen) {
+            free(lat_us);
+            free(consecutive_fail);
+            free(frozen);
+            printf("FAIL: no memory for fail-close bench\n");
+            return 27;
+        }
+
+        t_all0 = mono_us_now();
+        for (uint32_t it = 0; it < iterations; it++) {
+            uint64_t iter_t0 = mono_us_now();
+            uint64_t iter_t1;
+            uint64_t iter_lat_count = 0;
+            uint64_t iter_lat_sum = 0;
+            uint64_t iter_ok = 0;
+            uint64_t iter_err = 0;
+            uint64_t iter_skipped = 0;
+            uint64_t iter_new_freeze = 0;
+            uint64_t iter_p50 = 0;
+            uint64_t iter_p95 = 0;
+            uint64_t iter_p99 = 0;
+            double iter_elapsed_s;
+            double iter_pair_rate;
+
+            if (!iter_lat_us) {
+                iter_lat_us = (uint64_t *)calloc((size_t)sel_n, sizeof(uint64_t));
+                if (!iter_lat_us) {
+                    free(lat_us);
+                    free(consecutive_fail);
+                    free(frozen);
+                    printf("FAIL: no memory for iter latency samples\n");
+                    return 28;
+                }
+            }
+
+            for (uint32_t i = 0; i < n; i++) {
+                uav_cmd_t wr;
+                uav_cmd_t rd;
+                uint64_t t0, t1;
+                uint32_t round_id;
+
+                if (!selected[i])
+                    continue;
+                if (frozen[i]) {
+                    iter_skipped++;
+                    skipped_frozen++;
+                    continue;
+                }
+                round_id = round_base + it;
+                memset(&wr, 0, sizeof(wr));
+                wr.uav_id = rows[i].uav_id;
+                wr.round_id = round_id;
+                wr.target_lat = 39.900000 + ((double)(rows[i].uav_id % 100u) * 1e-6);
+                wr.target_lon = 116.400000 + ((double)(rows[i].uav_id % 100u) * 1e-6);
+                wr.target_alt = 120.0 + (double)(rows[i].uav_id % 30u);
+                wr.speed = 3.0f + (float)(rows[i].uav_id % 5u) * 0.1f;
+
+                rc = fc_runtime_client_set_session(&client, rows[i].cmd.session_id);
+                if (rc != FC_RUNTIME_OK) {
+                    iter_err++;
+                    pair_err++;
+                    consecutive_fail[i]++;
+                    goto maybe_freeze;
+                }
+
+                t0 = mono_us_now();
+                if (rows[i].uav_id == inject_uav && it >= inject_from_iter) {
+                    rc = FC_RUNTIME_ENOTFOUND;
+                } else {
+                    rc = fc_runtime_client_remote_write(&client, &rows[i].cmd, (const uint8_t *)&wr, (uint32_t)sizeof(wr));
+                }
+                if (rc != FC_RUNTIME_OK) {
+                    iter_err++;
+                    pair_err++;
+                    consecutive_fail[i]++;
+                    goto maybe_freeze;
+                }
+                rc = fc_runtime_client_remote_read(&client, &rows[i].cmd, 0, (uint32_t)sizeof(rd), (uint8_t *)&rd);
+                t1 = mono_us_now();
+                if (rc != FC_RUNTIME_OK || rd.round_id != round_id || fabs(rd.target_alt - wr.target_alt) > 1e-6) {
+                    iter_err++;
+                    pair_err++;
+                    consecutive_fail[i]++;
+                    goto maybe_freeze;
+                }
+
+                consecutive_fail[i] = 0;
+                iter_ok++;
+                pair_ok++;
+                op_ok += 2;
+                if (lat_count < lat_cap) {
+                    lat_us[lat_count++] = (t1 >= t0) ? (t1 - t0) : 0;
+                    lat_sum += lat_us[lat_count - 1];
+                }
+                if (iter_lat_count < sel_n) {
+                    iter_lat_us[iter_lat_count++] = (t1 >= t0) ? (t1 - t0) : 0;
+                    iter_lat_sum += iter_lat_us[iter_lat_count - 1];
+                }
+                continue;
+
+maybe_freeze:
+                if (!frozen[i] && consecutive_fail[i] >= fail_threshold) {
+                    frozen[i] = 1;
+                    freeze_events++;
+                    frozen_uav++;
+                    iter_new_freeze++;
+                    printf("FAILCLOSE_EVENT freeze uav=%u idx=%u consec_fail=%u iter=%u\n",
+                           rows[i].uav_id, i, consecutive_fail[i], it);
+                }
+            }
+
+            iter_t1 = mono_us_now();
+            if (iter_lat_count > 0) {
+                qsort(iter_lat_us, (size_t)iter_lat_count, sizeof(uint64_t), cmp_u64);
+                iter_p50 = iter_lat_us[(iter_lat_count - 1) * 50 / 100];
+                iter_p95 = iter_lat_us[(iter_lat_count - 1) * 95 / 100];
+                iter_p99 = iter_lat_us[(iter_lat_count - 1) * 99 / 100];
+            }
+            iter_elapsed_s = (iter_t1 > iter_t0) ? ((double)(iter_t1 - iter_t0) / 1000000.0) : 1e-9;
+            iter_pair_rate = (double)iter_ok / iter_elapsed_s;
+            printf("FAILCLOSE_ITER idx=%u ok=%" PRIu64 " err=%" PRIu64 " skipped=%" PRIu64
+                   " new_freeze=%" PRIu64 " frozen_uav=%" PRIu64
+                   " latency_us_p50=%" PRIu64 " latency_us_p95=%" PRIu64 " latency_us_p99=%" PRIu64
+                   " latency_us_mean=%.3f pair_per_sec=%.3f elapsed_s=%.3f\n",
+                   it,
+                   iter_ok,
+                   iter_err,
+                   iter_skipped,
+                   iter_new_freeze,
+                   frozen_uav,
+                   iter_p50,
+                   iter_p95,
+                   iter_p99,
+                   (iter_lat_count > 0) ? ((double)iter_lat_sum / (double)iter_lat_count) : 0.0,
+                   iter_pair_rate,
+                   iter_elapsed_s);
+        }
+        t_all1 = mono_us_now();
+
+        if (lat_count == 0 || t_all1 <= t_all0) {
+            free(iter_lat_us);
+            free(lat_us);
+            free(consecutive_fail);
+            free(frozen);
+            printf("FAIL: no valid samples\n");
+            return 29;
+        }
+
+        qsort(lat_us, (size_t)lat_count, sizeof(uint64_t), cmp_u64);
+        p50 = lat_us[(lat_count - 1) * 50 / 100];
+        p95 = lat_us[(lat_count - 1) * 95 / 100];
+        p99 = lat_us[(lat_count - 1) * 99 / 100];
+        elapsed_s = (double)(t_all1 - t_all0) / 1000000.0;
+        pair_rate = (double)pair_ok / elapsed_s;
+        op_rate = (double)op_ok / elapsed_s;
+        printf("FAILCLOSE_SUMMARY selected=%u iterations=%u fail_threshold=%u"
+               " pair_ok=%" PRIu64 " pair_err=%" PRIu64 " frozen_uav=%" PRIu64
+               " freeze_events=%" PRIu64 " skipped_frozen=%" PRIu64
+               " latency_us_p50=%" PRIu64 " latency_us_p95=%" PRIu64 " latency_us_p99=%" PRIu64
+               " latency_us_mean=%.3f pair_per_sec=%.3f op_per_sec=%.3f elapsed_s=%.3f\n",
+               sel_n,
+               iterations,
+               fail_threshold,
+               pair_ok,
+               pair_err,
+               frozen_uav,
+               freeze_events,
+               skipped_frozen,
+               p50,
+               p95,
+               p99,
+               (double)lat_sum / (double)lat_count,
+               pair_rate,
+               op_rate,
+               elapsed_s);
+        free(iter_lat_us);
+        free(lat_us);
+        free(consecutive_fail);
+        free(frozen);
     } else {
         usage(argv[0]);
         return 12;
