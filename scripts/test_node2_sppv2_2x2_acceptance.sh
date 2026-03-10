@@ -30,6 +30,8 @@ before="$(extract_counter)"
 echo "baseline sppv2_2x2=${before}"
 
 echo "[2/3] send synthetic vmmu chunks for 2x2 acceptance"
+SESSION_ID="$(( (RANDOM << 16) | RANDOM ))"
+REGION_ID="$(( (RANDOM << 16) | RANDOM ))"
 ${DOCKER_CMD[@]} exec -i "${EDGE1}" python3 - <<PY
 import socket, struct
 
@@ -39,8 +41,8 @@ fmt = '<IBBHII16sQIIIHHHHHH'
 MAGIC = 0x46524354
 VERSION = 1
 OP = 2
-SESSION = 12345
-REGION = 345
+SESSION = int('${SESSION_ID}') & 0xFFFF
+REGION = int('${REGION_ID}') & 0xFFFFFFFF
 GEN = 7
 TOTAL = 256
 chunks = [0, 1, 64, 65, 2, 66]
