@@ -26,6 +26,7 @@ ENABLE_FASTPROTO="${ENABLE_FASTPROTO:-0}"
 ENABLE_QUIC="${ENABLE_QUIC:-0}"
 RUN_NONCE="${RUN_NONCE:-$(( (10#$(date +%S) * 17 + $$) % 1000 ))}"
 BASELINE_PROFILE="${BASELINE_PROFILE:-paper_v1}"
+TRANSPORT_BASELINE_AVAILABLE=1
 
 apply_baseline_profile() {
   case "${BASELINE_PROFILE}" in
@@ -103,6 +104,33 @@ cleanup_residual() {
     "pkill -x runtime_udp_bench || true; pkill -x tcp_fast_tx || true; pkill -x udp_raw_tx || true; pkill -x fast_proto_tx || true; pkill -f quic_fast_tx.py || true" >/dev/null 2>&1 || true
 }
 
+ensure_rte_config_header() {
+  local host_hdr="flowcore_l2fwd_optimize_v3/rte_config.h"
+  local host_build_hdr="flowcore_l2fwd_optimize_v3/rte_build_config.h"
+  if [[ ! -f "${host_hdr}" ]]; then
+    if [[ -f "/usr/local/include/rte_config.h" ]]; then
+      cp /usr/local/include/rte_config.h "${host_hdr}"
+    else
+      echo "missing rte_config.h on host" >&2
+      return 1
+    fi
+  fi
+  if [[ ! -f "${host_build_hdr}" ]]; then
+    if [[ -f "/usr/local/include/rte_build_config.h" ]]; then
+      cp /usr/local/include/rte_build_config.h "${host_build_hdr}"
+    else
+      echo "missing rte_build_config.h on host" >&2
+      return 1
+    fi
+  fi
+  "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc 'mkdir -p /usr/local/include'
+  "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc 'mkdir -p /usr/local/include'
+  "${DOCKER_CMD[@]}" cp "${host_hdr}" "${TX_CONTAINER}:/usr/local/include/rte_config.h"
+  "${DOCKER_CMD[@]}" cp "${host_hdr}" "${RX_CONTAINER}:/usr/local/include/rte_config.h"
+  "${DOCKER_CMD[@]}" cp "${host_build_hdr}" "${TX_CONTAINER}:/usr/local/include/rte_build_config.h"
+  "${DOCKER_CMD[@]}" cp "${host_build_hdr}" "${RX_CONTAINER}:/usr/local/include/rte_build_config.h"
+}
+
 ensure_env() {
   if ! "${DOCKER_CMD[@]}" inspect "${TX_CONTAINER}" >/dev/null 2>&1 || \
      ! "${DOCKER_CMD[@]}" inspect "${RX_CONTAINER}" >/dev/null 2>&1; then
@@ -111,22 +139,48 @@ ensure_env() {
 }
 
 compile_once() {
-  "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/runtime.h "${RX_CONTAINER}:/flowcore_l2fwd_optimize_v3/runtime.h"
-  "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/runtime.c "${RX_CONTAINER}:/flowcore_l2fwd_optimize_v3/runtime.c"
-  "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/runtime_client.h "${TX_CONTAINER}:/flowcore_l2fwd_optimize_v3/runtime_client.h"
-  "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/runtime_client.c "${TX_CONTAINER}:/flowcore_l2fwd_optimize_v3/runtime_client.c"
-  "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/runtime_ctrl_tcp.h "${TX_CONTAINER}:/tmp/runtime_ctrl_tcp.h"
-  "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/runtime_ctrl_tcp.h "${RX_CONTAINER}:/flowcore_l2fwd_optimize_v3/runtime_ctrl_tcp.h"
-  "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/runtime_udp_bench.c "${TX_CONTAINER}:/tmp/runtime_udp_bench.c"
-  "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/runtime_udp_server.c "${RX_CONTAINER}:/tmp/runtime_udp_server.c"
+  local bench_bin="/tmp/runtime_udp_bench.host"
+  local server_bin="/tmp/runtime_udp_server.host"
 
-  "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc \
-    'cd /tmp && gcc -O3 -march=native -pthread -I/tmp -I/flowcore_l2fwd_optimize_v3 runtime_udp_bench.c /flowcore_l2fwd_optimize_v3/runtime_client.c $(pkg-config --cflags --libs libdpdk) -o runtime_udp_bench'
-  "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc \
-    'cd /tmp && gcc -O3 -march=native -I/flowcore_l2fwd_optimize_v3 runtime_udp_server.c /flowcore_l2fwd_optimize_v3/runtime.c $(pkg-config --cflags --libs libdpdk) -o runtime_udp_server'
+  gcc -O3 -march=native -pthread \
+    -Iflowcore_l2fwd_optimize_v3 \
+    flowcore_l2fwd_optimize_v3/runtime_udp_bench.c \
+    flowcore_l2fwd_optimize_v3/runtime_client.c \
+    $(pkg-config --cflags --libs libdpdk) \
+    -o "${bench_bin}"
+
+  gcc -O3 -march=native \
+    -Iflowcore_l2fwd_optimize_v3 \
+    flowcore_l2fwd_optimize_v3/runtime_udp_server.c \
+    flowcore_l2fwd_optimize_v3/runtime.c \
+    $(pkg-config --cflags --libs libdpdk) \
+    -o "${server_bin}"
+
+  "${DOCKER_CMD[@]}" cp "${bench_bin}" "${TX_CONTAINER}:/tmp/runtime_udp_bench"
+  "${DOCKER_CMD[@]}" cp "${server_bin}" "${RX_CONTAINER}:/tmp/runtime_udp_server"
+  "${DOCKER_CMD[@]}" exec "${TX_CONTAINER}" bash -lc 'chmod +x /tmp/runtime_udp_bench'
+  "${DOCKER_CMD[@]}" exec "${RX_CONTAINER}" bash -lc 'chmod +x /tmp/runtime_udp_server'
 }
 
 compile_transport_once() {
+  local required=(
+    "flowcore_l2fwd_optimize_v3/fast_proto.h"
+    "flowcore_l2fwd_optimize_v3/fast_proto_tx.c"
+    "flowcore_l2fwd_optimize_v3/fast_proto_rx.c"
+    "flowcore_l2fwd_optimize_v3/udp_raw_tx.c"
+    "flowcore_l2fwd_optimize_v3/udp_raw_rx.c"
+    "flowcore_l2fwd_optimize_v3/tcp_fast_tx.c"
+    "flowcore_l2fwd_optimize_v3/tcp_fast_rx.c"
+  )
+  local f
+  for f in "${required[@]}"; do
+    if [[ ! -f "${f}" ]]; then
+      echo "[transport-baseline] skip: missing ${f}"
+      TRANSPORT_BASELINE_AVAILABLE=0
+      return 0
+    fi
+  done
+
   "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/fast_proto.h "${TX_CONTAINER}:/tmp/fast_proto.h"
   "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/fast_proto.h "${RX_CONTAINER}:/tmp/fast_proto.h"
   "${DOCKER_CMD[@]}" cp flowcore_l2fwd_optimize_v3/fast_proto_tx.c "${TX_CONTAINER}:/tmp/fast_proto_tx.c"
@@ -291,6 +345,10 @@ run_transport_compare() {
   local udp_fastproto_gbps="NA"
   local udp_raw_gbps="NA"
   local quic_gbps="NA"
+  if [[ "${TRANSPORT_BASELINE_AVAILABLE}" != "1" ]]; then
+    echo "${profile}|N/A(skipped)|N/A(skipped)|N/A(skipped)|N/A(skipped)"
+    return 0
+  fi
   cleanup_residual
 
   PROFILE="${profile}" TX_CONTAINER="${TX_CONTAINER}" RX_CONTAINER="${RX_CONTAINER}" \

@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <arpa/inet.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,6 +92,58 @@ static int parse_mac_env(const char *name, struct rte_ether_addr *out)
     if (!v || v[0] == '\0' || !out)
         return -1;
     return rte_ether_unformat_addr(v, out);
+}
+
+static int parse_carrier_env(const char *name, uint8_t *out)
+{
+    const char *v = getenv(name);
+    if (!out)
+        return -1;
+    if (!v || v[0] == '\0' || strcmp(v, "eth") == 0) {
+        *out = FC_RUNTIME_DPDK_CARRIER_ETH;
+        return 0;
+    }
+    if (strcmp(v, "ipv4") == 0) {
+        *out = FC_RUNTIME_DPDK_CARRIER_IPV4;
+        return 0;
+    }
+    if (strcmp(v, "ipv6") == 0) {
+        *out = FC_RUNTIME_DPDK_CARRIER_IPV6;
+        return 0;
+    }
+    if (strcmp(v, "srv6") == 0) {
+        *out = FC_RUNTIME_DPDK_CARRIER_SRV6;
+        return 0;
+    }
+    return -1;
+}
+
+static int parse_ipv4_env(const char *name, uint32_t *out_be)
+{
+    const char *v = getenv(name);
+    struct in_addr addr;
+    if (!out_be)
+        return -1;
+    if (!v || v[0] == '\0')
+        return 0;
+    if (inet_pton(AF_INET, v, &addr) != 1)
+        return -1;
+    *out_be = addr.s_addr;
+    return 0;
+}
+
+static int parse_ipv6_env(const char *name, uint8_t *out16)
+{
+    const char *v = getenv(name);
+    struct in6_addr addr6;
+    if (!out16)
+        return -1;
+    if (!v || v[0] == '\0')
+        return 0;
+    if (inet_pton(AF_INET6, v, &addr6) != 1)
+        return -1;
+    memcpy(out16, &addr6, 16);
+    return 0;
 }
 
 static int build_eal_argv(char **base,
@@ -196,6 +249,14 @@ int main(int argc, char **argv)
     uint16_t dpdk_rxq = 0;
     uint16_t dpdk_txq = 0;
     uint16_t ether_type = FC_RUNTIME_DPDK_DEFAULT_ETHER_TYPE;
+    uint16_t udp_src_port = FC_RUNTIME_DPDK_DEFAULT_UDP_SRC_PORT;
+    uint16_t udp_dst_port = FC_RUNTIME_DPDK_DEFAULT_UDP_DST_PORT;
+    uint8_t carrier = FC_RUNTIME_DPDK_CARRIER_ETH;
+    uint32_t ipv4_src_be = 0;
+    uint32_t ipv4_dst_be = 0;
+    uint8_t ipv6_src[16] = {0};
+    uint8_t ipv6_dst[16] = {0};
+    uint8_t srv6_seg[16] = {0};
     uint32_t bytes = 4096;
     int port_started = 0;
     int err;
@@ -256,8 +317,19 @@ int main(int argc, char **argv)
         if (parse_u16_env("VMMU_DPDK_PORT", &dpdk_port, 0) != 0 ||
             parse_u16_env("VMMU_DPDK_RXQ", &dpdk_rxq, 0) != 0 ||
             parse_u16_env("VMMU_DPDK_TXQ", &dpdk_txq, 0) != 0 ||
-            parse_u16_env("VMMU_DPDK_ETHER_TYPE", &ether_type, FC_RUNTIME_DPDK_DEFAULT_ETHER_TYPE) != 0) {
+            parse_u16_env("VMMU_DPDK_ETHER_TYPE", &ether_type, FC_RUNTIME_DPDK_DEFAULT_ETHER_TYPE) != 0 ||
+            parse_u16_env("VMMU_DPDK_UDP_SRC_PORT", &udp_src_port, FC_RUNTIME_DPDK_DEFAULT_UDP_SRC_PORT) != 0 ||
+            parse_u16_env("VMMU_DPDK_UDP_DST_PORT", &udp_dst_port, FC_RUNTIME_DPDK_DEFAULT_UDP_DST_PORT) != 0 ||
+            parse_carrier_env("VMMU_DPDK_CARRIER", &carrier) != 0) {
             printf("FAIL: invalid VMMU_DPDK_* env\n");
+            return 4;
+        }
+        if (parse_ipv4_env("VMMU_DPDK_IPV4_SRC", &ipv4_src_be) != 0 ||
+            parse_ipv4_env("VMMU_DPDK_IPV4_DST", &ipv4_dst_be) != 0 ||
+            parse_ipv6_env("VMMU_DPDK_IPV6_SRC", ipv6_src) != 0 ||
+            parse_ipv6_env("VMMU_DPDK_IPV6_DST", ipv6_dst) != 0 ||
+            parse_ipv6_env("VMMU_DPDK_SRV6_SEG", srv6_seg) != 0) {
+            printf("FAIL: invalid VMMU_DPDK_IP* env\n");
             return 4;
         }
         if (parse_mac_env("VMMU_DPDK_DST_MAC", &dst_mac) != 0) {
@@ -288,6 +360,14 @@ int main(int argc, char **argv)
         dpdk_cfg.dst_mac = dst_mac;
         dpdk_cfg.ether_type = ether_type;
         dpdk_cfg.rx_burst_size = 32;
+        dpdk_cfg.carrier = carrier;
+        dpdk_cfg.udp_src_port = udp_src_port;
+        dpdk_cfg.udp_dst_port = udp_dst_port;
+        dpdk_cfg.ipv4_src_addr_be = ipv4_src_be;
+        dpdk_cfg.ipv4_dst_addr_be = ipv4_dst_be;
+        memcpy(dpdk_cfg.ipv6_src_addr, ipv6_src, sizeof(ipv6_src));
+        memcpy(dpdk_cfg.ipv6_dst_addr, ipv6_dst, sizeof(ipv6_dst));
+        memcpy(dpdk_cfg.srv6_segment, srv6_seg, sizeof(srv6_seg));
         if (fc_runtime_dpdk_transport_init(&dpdk_transport, &dpdk_cfg) != 0) {
             printf("FAIL: fc_runtime_dpdk_transport_init\n");
             return 9;

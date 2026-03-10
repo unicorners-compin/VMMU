@@ -9,6 +9,15 @@
 #include "runtime.h"
 
 #define FC_RUNTIME_DPDK_DEFAULT_ETHER_TYPE 0x88B5u
+#define FC_RUNTIME_DPDK_DEFAULT_UDP_SRC_PORT 9000u
+#define FC_RUNTIME_DPDK_DEFAULT_UDP_DST_PORT 9001u
+
+enum fc_runtime_dpdk_carrier {
+    FC_RUNTIME_DPDK_CARRIER_ETH = 0,
+    FC_RUNTIME_DPDK_CARRIER_IPV4 = 1,
+    FC_RUNTIME_DPDK_CARRIER_IPV6 = 2,
+    FC_RUNTIME_DPDK_CARRIER_SRV6 = 3,
+};
 
 struct fc_runtime_dpdk_transport_cfg {
     uint16_t port_id;
@@ -19,6 +28,14 @@ struct fc_runtime_dpdk_transport_cfg {
     struct rte_ether_addr dst_mac;
     uint16_t ether_type;
     uint16_t rx_burst_size;
+    uint8_t carrier;
+    uint16_t udp_src_port;
+    uint16_t udp_dst_port;
+    uint32_t ipv4_src_addr_be;
+    uint32_t ipv4_dst_addr_be;
+    uint8_t ipv6_src_addr[16];
+    uint8_t ipv6_dst_addr[16];
+    uint8_t srv6_segment[16];
 };
 
 struct fc_runtime_dpdk_transport {

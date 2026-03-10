@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: vmmu-regression vmmu-up vmmu-down api-contract-v1-gate multi-uav-demo cloud-direct-vmmu-demo cloud-edge-mavsim-demo cloud-edge-controller-demo
+.PHONY: vmmu-regression vmmu-up vmmu-down dpdk-3proto-test api-contract-v1-gate multi-uav-demo cloud-direct-vmmu-demo cloud-edge-mavsim-demo cloud-edge-controller-demo
 
 vmmu-regression:
 	@bash scripts/vmmu_regression_gate.sh
@@ -10,6 +10,9 @@ vmmu-up:
 
 vmmu-down:
 	@bash scripts/down_vmmu_ovs_docker_env.sh
+
+dpdk-3proto-test:
+	@bash scripts/test_dpdk_carriers_3proto.sh
 
 api-contract-v1-gate:
 	@bash scripts/api_contract_v1_gate.sh

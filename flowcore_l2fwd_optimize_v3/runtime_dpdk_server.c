@@ -8,6 +8,7 @@
 #include <rte_byteorder.h>
 #include <rte_eal.h>
 #include <rte_ethdev.h>
+#include <rte_ip.h>
 #include <rte_mbuf.h>
 
 #include "runtime.h"
@@ -16,6 +17,33 @@
 static volatile sig_atomic_t g_stop = 0;
 
 #define FC_EAL_ARGV_MAX 64
+
+struct fc_srv6_hdr {
+    uint8_t next_hdr;
+    uint8_t hdr_ext_len;
+    uint8_t routing_type;
+    uint8_t segments_left;
+    uint8_t last_entry;
+    uint8_t flags;
+    rte_be16_t tag;
+} __attribute__((packed));
+
+enum rx_carrier_kind {
+    RX_CARRIER_ETH = 0,
+    RX_CARRIER_IPV4 = 1,
+    RX_CARRIER_IPV6 = 2,
+    RX_CARRIER_SRV6 = 3,
+};
+
+struct rx_parse_result {
+    enum rx_carrier_kind carrier;
+    struct rte_ether_hdr *eth;
+    struct rte_ipv4_hdr *ip4;
+    struct rte_ipv6_hdr *ip6;
+    struct rte_udp_hdr *udp;
+    uint8_t *payload;
+    uint16_t payload_len;
+};
 
 static int obs_enabled(void)
 {
@@ -128,6 +156,133 @@ static int setup_port(uint16_t port_id, uint16_t rxq, uint16_t txq, struct rte_m
     return 0;
 }
 
+static int parse_payload_from_mbuf(struct rte_mbuf *m,
+                                   uint16_t custom_ether_type,
+                                   struct rx_parse_result *out)
+{
+    uint8_t *base;
+    uint32_t remain;
+    uint16_t etype;
+
+    if (!m || !out)
+        return -1;
+    if (rte_pktmbuf_pkt_len(m) < sizeof(struct rte_ether_hdr))
+        return -1;
+    memset(out, 0, sizeof(*out));
+    base = rte_pktmbuf_mtod(m, uint8_t *);
+    out->eth = (struct rte_ether_hdr *)base;
+    etype = rte_be_to_cpu_16(out->eth->ether_type);
+    remain = rte_pktmbuf_pkt_len(m) - sizeof(*out->eth);
+
+    if (etype == custom_ether_type) {
+        out->carrier = RX_CARRIER_ETH;
+        out->payload = base + sizeof(*out->eth);
+        out->payload_len = (uint16_t)remain;
+        return 0;
+    }
+
+    if (etype == RTE_ETHER_TYPE_IPV4) {
+        uint8_t *p = base + sizeof(*out->eth);
+        uint16_t ihl;
+        uint16_t udp_len;
+        out->ip4 = (struct rte_ipv4_hdr *)p;
+        if (remain < sizeof(*out->ip4))
+            return -1;
+        ihl = (uint16_t)((out->ip4->version_ihl & 0x0fu) * 4u);
+        if (ihl < sizeof(*out->ip4) || remain < (uint32_t)ihl + sizeof(struct rte_udp_hdr))
+            return -1;
+        if (out->ip4->next_proto_id != IPPROTO_UDP)
+            return -2;
+        out->udp = (struct rte_udp_hdr *)(p + ihl);
+        udp_len = rte_be_to_cpu_16(out->udp->dgram_len);
+        if (udp_len < sizeof(*out->udp) || remain < (uint32_t)ihl + udp_len)
+            return -1;
+        out->carrier = RX_CARRIER_IPV4;
+        out->payload = (uint8_t *)(out->udp + 1);
+        out->payload_len = (uint16_t)(udp_len - sizeof(*out->udp));
+        return 0;
+    }
+
+    if (etype == RTE_ETHER_TYPE_IPV6) {
+        uint8_t *p = base + sizeof(*out->eth);
+        uint8_t *l4;
+        uint32_t l4_remain;
+        if (remain < sizeof(struct rte_ipv6_hdr))
+            return -1;
+        out->ip6 = (struct rte_ipv6_hdr *)p;
+        l4 = p + sizeof(*out->ip6);
+        l4_remain = remain - sizeof(*out->ip6);
+        if (out->ip6->proto == IPPROTO_UDP) {
+            uint16_t udp_len;
+            if (l4_remain < sizeof(struct rte_udp_hdr))
+                return -1;
+            out->udp = (struct rte_udp_hdr *)l4;
+            udp_len = rte_be_to_cpu_16(out->udp->dgram_len);
+            if (udp_len < sizeof(*out->udp) || l4_remain < udp_len)
+                return -1;
+            out->carrier = RX_CARRIER_IPV6;
+            out->payload = (uint8_t *)(out->udp + 1);
+            out->payload_len = (uint16_t)(udp_len - sizeof(*out->udp));
+            return 0;
+        }
+        if (out->ip6->proto == IPPROTO_ROUTING) {
+            struct fc_srv6_hdr *srh;
+            uint16_t srh_len;
+            uint16_t udp_len;
+            if (l4_remain < sizeof(*srh))
+                return -1;
+            srh = (struct fc_srv6_hdr *)l4;
+            if (srh->routing_type != 4 || srh->next_hdr != IPPROTO_UDP)
+                return -2;
+            srh_len = (uint16_t)((srh->hdr_ext_len + 1u) * 8u);
+            if (srh_len < sizeof(*srh) || l4_remain < (uint32_t)srh_len + sizeof(struct rte_udp_hdr))
+                return -1;
+            out->udp = (struct rte_udp_hdr *)(l4 + srh_len);
+            l4_remain -= srh_len;
+            udp_len = rte_be_to_cpu_16(out->udp->dgram_len);
+            if (udp_len < sizeof(*out->udp) || l4_remain < udp_len)
+                return -1;
+            out->carrier = RX_CARRIER_SRV6;
+            out->payload = (uint8_t *)(out->udp + 1);
+            out->payload_len = (uint16_t)(udp_len - sizeof(*out->udp));
+            return 0;
+        }
+    }
+    return -2;
+}
+
+static void rewrite_reply_headers(struct rx_parse_result *p,
+                                  const struct rte_ether_addr *reply_src_mac)
+{
+    struct rte_ether_addr src;
+    if (!p || !p->eth || !reply_src_mac)
+        return;
+    src = p->eth->src_addr;
+    p->eth->src_addr = *reply_src_mac;
+    p->eth->dst_addr = src;
+    if (p->carrier == RX_CARRIER_IPV4 && p->ip4 && p->udp) {
+        rte_be32_t a = p->ip4->src_addr;
+        rte_be16_t psrc = p->udp->src_port;
+        p->ip4->src_addr = p->ip4->dst_addr;
+        p->ip4->dst_addr = a;
+        p->udp->src_port = p->udp->dst_port;
+        p->udp->dst_port = psrc;
+        p->ip4->hdr_checksum = 0;
+        p->ip4->hdr_checksum = rte_ipv4_cksum(p->ip4);
+        p->udp->dgram_cksum = 0;
+    } else if ((p->carrier == RX_CARRIER_IPV6 || p->carrier == RX_CARRIER_SRV6) && p->ip6 && p->udp) {
+        uint8_t a6[16];
+        rte_be16_t psrc = p->udp->src_port;
+        memcpy(a6, p->ip6->src_addr, sizeof(a6));
+        memcpy(p->ip6->src_addr, p->ip6->dst_addr, sizeof(a6));
+        memcpy(p->ip6->dst_addr, a6, sizeof(a6));
+        p->udp->src_port = p->udp->dst_port;
+        p->udp->dst_port = psrc;
+        p->udp->dgram_cksum = 0;
+        p->udp->dgram_cksum = rte_ipv6_udptcp_cksum(p->ip6, p->udp);
+    }
+}
+
 int main(int argc, char **argv)
 {
     char lcore_arg[16];
@@ -215,44 +370,47 @@ int main(int argc, char **argv)
             continue;
         for (uint16_t i = 0; i < n; i++) {
             struct rte_mbuf *m = pkts[i];
-            struct rte_ether_hdr *eth;
-            uint8_t *data;
-            uint16_t plen;
+            struct rx_parse_result parsed;
+            int prc;
             int should_reply;
 
-            if (rte_pktmbuf_data_len(m) < sizeof(*eth)) {
+            if (rte_pktmbuf_data_len(m) < sizeof(struct rte_ether_hdr)) {
                 rte_pktmbuf_free(m);
                 rx_short_eth++;
                 rx_drop++;
                 continue;
             }
-            data = rte_pktmbuf_mtod(m, uint8_t *);
-            eth = (struct rte_ether_hdr *)data;
-            if (eth->ether_type != rte_cpu_to_be_16(ether_type)) {
+            prc = parse_payload_from_mbuf(m, ether_type, &parsed);
+            if (prc == -2) {
                 rte_pktmbuf_free(m);
                 rx_etype_mismatch++;
                 continue;
             }
-            plen = (uint16_t)(rte_pktmbuf_pkt_len(m) - sizeof(*eth));
-            if (plen != FC_RUNTIME_PAYLOAD_LEN) {
+            if (prc != 0 || parsed.payload_len != FC_RUNTIME_PAYLOAD_LEN) {
                 rte_pktmbuf_free(m);
                 rx_len_mismatch++;
                 rx_drop++;
                 continue;
             }
-            if (!fc_runtime_is_packet(data + sizeof(*eth), FC_RUNTIME_PAYLOAD_LEN)) {
+            if (!fc_runtime_is_packet(parsed.payload, FC_RUNTIME_PAYLOAD_LEN)) {
                 rte_pktmbuf_free(m);
                 rx_non_runtime++;
                 rx_drop++;
                 continue;
             }
+            {
+                const struct fc_runtime_hdr *rh = (const struct fc_runtime_hdr *)parsed.payload;
+                if ((rh->flags & FC_RUNTIME_F_ACK) != 0u) {
+                    rte_pktmbuf_free(m);
+                    rx_non_runtime++;
+                    continue;
+                }
+            }
 
             rx_ok++;
-            should_reply = fc_runtime_handle(data + sizeof(*eth), FC_RUNTIME_PAYLOAD_LEN);
+            should_reply = fc_runtime_handle(parsed.payload, FC_RUNTIME_PAYLOAD_LEN);
             if (should_reply) {
-                struct rte_ether_addr src = eth->src_addr;
-                eth->src_addr = dst_mac;
-                eth->dst_addr = src;
+                rewrite_reply_headers(&parsed, &dst_mac);
                 if (rte_eth_tx_burst(port, txq, &m, 1) == 1) {
                     tx_ok++;
                     continue;
