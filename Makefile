@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: vmmu-regression vmmu-up vmmu-down dpdk-3proto-test api-contract-v1-gate multi-uav-demo cloud-direct-vmmu-demo cloud-edge-mavsim-demo cloud-edge-controller-demo
+.PHONY: vmmu-regression vmmu-up vmmu-down dpdk-3proto-test ebpf-xdp-enable ebpf-xdp-verify ebpf-xdp-disable api-contract-v1-gate multi-uav-demo cloud-direct-vmmu-demo cloud-edge-mavsim-demo cloud-edge-controller-demo
 
 vmmu-regression:
 	@bash scripts/vmmu_regression_gate.sh
@@ -13,6 +13,15 @@ vmmu-down:
 
 dpdk-3proto-test:
 	@bash scripts/test_dpdk_carriers_3proto.sh
+
+ebpf-xdp-enable:
+	@bash scripts/enable_5nodes_ebpf_xdp.sh
+
+ebpf-xdp-verify:
+	@bash scripts/verify_5nodes_ebpf_xdp.sh
+
+ebpf-xdp-disable:
+	@bash scripts/disable_5nodes_ebpf_xdp.sh
 
 api-contract-v1-gate:
 	@bash scripts/api_contract_v1_gate.sh
