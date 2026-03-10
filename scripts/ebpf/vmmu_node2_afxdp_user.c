@@ -14,6 +14,10 @@
 #include <net/if.h>
 #include <linux/if_link.h>
 #include <sys/resource.h>
+#include <netinet/ip.h>
+#include <netinet/ip6.h>
+#include <netinet/udp.h>
+#include <netinet/if_ether.h>
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -25,7 +29,55 @@
 #define UMEM_SIZE (NUM_FRAMES * FRAME_SIZE)
 #define BATCH_SIZE 64u
 
+#define FC_RUNTIME_MAGIC 0x46524354u
+#define FC_RUNTIME_VERSION 1u
+#define FC_RUNTIME_HDR_LEN 64u
+#define FC_RUNTIME_OP_WRITE 2u
+#define FC_RUNTIME_OP_WRITE_UNRELIABLE 5u
+
+#define SPPV2_TILE_TABLE_SIZE 16384u
+#define SPPV2_WINDOW_TABLE_SIZE 16384u
+
 static volatile sig_atomic_t g_stop = 0;
+
+struct fc_runtime_hdr_wire {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t opcode;
+    uint16_t flags;
+    uint32_t req_id;
+    uint32_t status;
+    uint8_t peer_ip[16];
+    uint64_t vaddr;
+    uint32_t offset;
+    uint32_t size;
+    uint32_t region_id;
+    uint16_t generation;
+    uint16_t chunk_id;
+    uint16_t total_chunks;
+    uint16_t data_len;
+    uint16_t ack_window;
+    uint16_t session_id;
+} __attribute__((packed));
+
+struct sppv2_tile_slot {
+    uint8_t used;
+    uint16_t session_id;
+    uint32_t region_id;
+    uint16_t generation;
+    uint16_t chunk_id;
+    uint8_t v0;
+};
+
+struct sppv2_window_slot {
+    uint8_t used;
+    uint8_t complete;
+    uint16_t session_id;
+    uint32_t region_id;
+    uint16_t generation;
+    uint16_t tl_chunk;
+    uint8_t mask;
+};
 
 struct app_ctx {
     const char *ifname;
@@ -50,6 +102,12 @@ struct app_ctx {
     void *umem_area;
 
     uint64_t pkts;
+    uint8_t sppv2_enable;
+    uint32_t sppv2_width_chunks;
+    uint64_t sppv2_complete_2x2;
+    uint64_t sppv2_sum_2x2;
+    struct sppv2_tile_slot tile_tab[SPPV2_TILE_TABLE_SIZE];
+    struct sppv2_window_slot win_tab[SPPV2_WINDOW_TABLE_SIZE];
 };
 
 static void on_sigint(int signo)
@@ -81,6 +139,8 @@ static int init_defaults(struct app_ctx *ctx)
     ctx->ether_type = 0x88B5u;
     ctx->udp_port_a = 9000u;
     ctx->udp_port_b = 9001u;
+    ctx->sppv2_enable = 1;
+    ctx->sppv2_width_chunks = 64u;
     return 0;
 }
 
@@ -114,6 +174,14 @@ static int parse_args(int argc, char **argv, struct app_ctx *ctx)
                 return -1;
         } else if (strcmp(argv[i], "--udp-port-b") == 0 && i + 1 < argc) {
             if (parse_u32(argv[++i], &ctx->udp_port_b) != 0)
+                return -1;
+        } else if (strcmp(argv[i], "--sppv2-enable") == 0 && i + 1 < argc) {
+            uint32_t v = 0;
+            if (parse_u32(argv[++i], &v) != 0)
+                return -1;
+            ctx->sppv2_enable = (v != 0u) ? 1u : 0u;
+        } else if (strcmp(argv[i], "--sppv2-width-chunks") == 0 && i + 1 < argc) {
+            if (parse_u32(argv[++i], &ctx->sppv2_width_chunks) != 0 || ctx->sppv2_width_chunks == 0u)
                 return -1;
         } else {
             return -1;
@@ -186,10 +254,8 @@ static int setup_xsk(struct app_ctx *ctx)
     ucfg.comp_size = 2048;
     ucfg.frame_size = FRAME_SIZE;
     ucfg.frame_headroom = 0;
-    if (xsk_umem__create(&ctx->umem, ctx->umem_area, UMEM_SIZE, &ctx->fq, &ctx->cq, &ucfg) != 0) {
-        fprintf(stderr, "xsk_umem__create errno=%d (%s)\n", errno, strerror(errno));
+    if (xsk_umem__create(&ctx->umem, ctx->umem_area, UMEM_SIZE, &ctx->fq, &ctx->cq, &ucfg) != 0)
         return -1;
-    }
 
     memset(&scfg, 0, sizeof(scfg));
     scfg.rx_size = 2048;
@@ -198,18 +264,14 @@ static int setup_xsk(struct app_ctx *ctx)
     scfg.xdp_flags = XDP_FLAGS_SKB_MODE;
     scfg.bind_flags = XDP_COPY;
     if (xsk_socket__create(&ctx->xsk, ctx->ifname, ctx->queue_id, ctx->umem,
-                           &ctx->rx, &ctx->tx, &scfg) != 0) {
-        fprintf(stderr, "xsk_socket__create errno=%d (%s)\n", errno, strerror(errno));
+                           &ctx->rx, &ctx->tx, &scfg) != 0)
         return -1;
-    }
 
     fd = xsk_socket__fd(ctx->xsk);
     if (fd < 0)
         return -1;
-    if (bpf_map_update_elem(ctx->xsks_map_fd, &ctx->queue_id, &fd, BPF_ANY) != 0) {
-        fprintf(stderr, "bpf_map_update_elem(xsks_map) errno=%d (%s)\n", errno, strerror(errno));
+    if (bpf_map_update_elem(ctx->xsks_map_fd, &ctx->queue_id, &fd, BPF_ANY) != 0)
         return -1;
-    }
 
     if (xsk_ring_prod__reserve(&ctx->fq, FQ_PREFILL, &idx) != FQ_PREFILL)
         return -1;
@@ -219,10 +281,248 @@ static int setup_xsk(struct app_ctx *ctx)
     return 0;
 }
 
+static int parse_vmmu_payload(const struct app_ctx *ctx,
+                              const uint8_t *pkt,
+                              uint32_t pkt_len,
+                              const uint8_t **payload_out,
+                              uint32_t *payload_len_out)
+{
+    const struct ether_header *eth;
+    const uint8_t *p;
+    uint32_t remain;
+    uint16_t et;
+
+    if (!ctx || !pkt || pkt_len < sizeof(*eth) || !payload_out || !payload_len_out)
+        return -1;
+
+    eth = (const struct ether_header *)pkt;
+    p = pkt + sizeof(*eth);
+    remain = pkt_len - sizeof(*eth);
+    et = ntohs(eth->ether_type);
+
+    if (et == (uint16_t)ctx->ether_type) {
+        *payload_out = p;
+        *payload_len_out = remain;
+        return 0;
+    }
+
+    if (et == ETHERTYPE_IP) {
+        const struct ip *ip4 = (const struct ip *)p;
+        const struct udphdr *uh;
+        uint32_t ihl;
+        uint16_t ulen;
+        if (remain < sizeof(*ip4))
+            return -1;
+        if (ip4->ip_p != IPPROTO_UDP)
+            return -1;
+        ihl = (uint32_t)ip4->ip_hl * 4u;
+        if (ihl < sizeof(*ip4) || remain < ihl + sizeof(*uh))
+            return -1;
+        uh = (const struct udphdr *)(p + ihl);
+        if (ntohs(uh->uh_sport) != (uint16_t)ctx->udp_port_a &&
+            ntohs(uh->uh_sport) != (uint16_t)ctx->udp_port_b &&
+            ntohs(uh->uh_dport) != (uint16_t)ctx->udp_port_a &&
+            ntohs(uh->uh_dport) != (uint16_t)ctx->udp_port_b)
+            return -1;
+        ulen = ntohs(uh->uh_ulen);
+        if (ulen < sizeof(*uh) || remain < ihl + ulen)
+            return -1;
+        *payload_out = (const uint8_t *)(uh + 1);
+        *payload_len_out = (uint32_t)(ulen - sizeof(*uh));
+        return 0;
+    }
+
+    if (et == ETHERTYPE_IPV6) {
+        const struct ip6_hdr *ip6 = (const struct ip6_hdr *)p;
+        const struct udphdr *uh;
+        uint16_t plen;
+        if (remain < sizeof(*ip6))
+            return -1;
+        if (ip6->ip6_nxt != IPPROTO_UDP)
+            return -1;
+        if (remain < sizeof(*ip6) + sizeof(*uh))
+            return -1;
+        uh = (const struct udphdr *)(p + sizeof(*ip6));
+        if (ntohs(uh->uh_sport) != (uint16_t)ctx->udp_port_a &&
+            ntohs(uh->uh_sport) != (uint16_t)ctx->udp_port_b &&
+            ntohs(uh->uh_dport) != (uint16_t)ctx->udp_port_a &&
+            ntohs(uh->uh_dport) != (uint16_t)ctx->udp_port_b)
+            return -1;
+        plen = ntohs(ip6->ip6_plen);
+        if (plen < sizeof(*uh) || remain < sizeof(*ip6) + plen)
+            return -1;
+        *payload_out = (const uint8_t *)(uh + 1);
+        *payload_len_out = (uint32_t)(plen - sizeof(*uh));
+        return 0;
+    }
+
+    return -1;
+}
+
+static struct sppv2_tile_slot *tile_upsert(struct app_ctx *ctx,
+                                           uint16_t session_id,
+                                           uint32_t region_id,
+                                           uint16_t generation,
+                                           uint16_t chunk_id)
+{
+    uint32_t i;
+    uint32_t h = (uint32_t)session_id ^ region_id ^ ((uint32_t)generation << 16) ^ chunk_id;
+    h %= SPPV2_TILE_TABLE_SIZE;
+    for (i = 0; i < 64u; i++) {
+        struct sppv2_tile_slot *s = &ctx->tile_tab[(h + i) % SPPV2_TILE_TABLE_SIZE];
+        if (!s->used ||
+            (s->session_id == session_id && s->region_id == region_id &&
+             s->generation == generation && s->chunk_id == chunk_id)) {
+            s->used = 1;
+            s->session_id = session_id;
+            s->region_id = region_id;
+            s->generation = generation;
+            s->chunk_id = chunk_id;
+            return s;
+        }
+    }
+    return &ctx->tile_tab[h];
+}
+
+static struct sppv2_window_slot *win_upsert(struct app_ctx *ctx,
+                                            uint16_t session_id,
+                                            uint32_t region_id,
+                                            uint16_t generation,
+                                            uint16_t tl_chunk)
+{
+    uint32_t i;
+    uint32_t h = (uint32_t)session_id ^ region_id ^ ((uint32_t)generation << 16) ^ tl_chunk;
+    h %= SPPV2_WINDOW_TABLE_SIZE;
+    for (i = 0; i < 64u; i++) {
+        struct sppv2_window_slot *s = &ctx->win_tab[(h + i) % SPPV2_WINDOW_TABLE_SIZE];
+        if (!s->used ||
+            (s->session_id == session_id && s->region_id == region_id &&
+             s->generation == generation && s->tl_chunk == tl_chunk)) {
+            if (!s->used) {
+                memset(s, 0, sizeof(*s));
+                s->used = 1;
+                s->session_id = session_id;
+                s->region_id = region_id;
+                s->generation = generation;
+                s->tl_chunk = tl_chunk;
+            }
+            return s;
+        }
+    }
+    return &ctx->win_tab[h];
+}
+
+static uint8_t tile_get_v0(const struct app_ctx *ctx,
+                           uint16_t session_id,
+                           uint32_t region_id,
+                           uint16_t generation,
+                           uint16_t chunk_id,
+                           int *ok)
+{
+    uint32_t i;
+    uint32_t h = (uint32_t)session_id ^ region_id ^ ((uint32_t)generation << 16) ^ chunk_id;
+    h %= SPPV2_TILE_TABLE_SIZE;
+    for (i = 0; i < 64u; i++) {
+        const struct sppv2_tile_slot *s = &ctx->tile_tab[(h + i) % SPPV2_TILE_TABLE_SIZE];
+        if (!s->used)
+            break;
+        if (s->session_id == session_id && s->region_id == region_id &&
+            s->generation == generation && s->chunk_id == chunk_id) {
+            *ok = 1;
+            return s->v0;
+        }
+    }
+    *ok = 0;
+    return 0;
+}
+
+static void sppv2_process_packet(struct app_ctx *ctx, const uint8_t *pkt, uint32_t pkt_len)
+{
+    const uint8_t *payload;
+    uint32_t payload_len;
+    const struct fc_runtime_hdr_wire *h;
+    struct sppv2_tile_slot *tile;
+    uint32_t width, row, col;
+    uint16_t tl_list[4];
+    uint8_t bit_list[4];
+    uint32_t nlist = 0;
+    uint32_t i;
+
+    if (!ctx || !ctx->sppv2_enable)
+        return;
+    if (parse_vmmu_payload(ctx, pkt, pkt_len, &payload, &payload_len) != 0)
+        return;
+    if (payload_len < FC_RUNTIME_HDR_LEN)
+        return;
+
+    h = (const struct fc_runtime_hdr_wire *)payload;
+    if (h->magic != FC_RUNTIME_MAGIC || h->version != FC_RUNTIME_VERSION)
+        return;
+    if (h->opcode != FC_RUNTIME_OP_WRITE && h->opcode != FC_RUNTIME_OP_WRITE_UNRELIABLE)
+        return;
+    if (h->total_chunks == 0u || h->chunk_id >= h->total_chunks)
+        return;
+
+    tile = tile_upsert(ctx, h->session_id, h->region_id, h->generation, h->chunk_id);
+    if (!tile)
+        return;
+    tile->v0 = (payload_len > FC_RUNTIME_HDR_LEN) ? payload[FC_RUNTIME_HDR_LEN] : 0u;
+
+    width = ctx->sppv2_width_chunks;
+    row = h->chunk_id / width;
+    col = h->chunk_id % width;
+
+    if (col + 1u < width && h->chunk_id + width + 1u < h->total_chunks) {
+        tl_list[nlist] = h->chunk_id;
+        bit_list[nlist++] = 1u;
+    }
+    if (row > 0u && col + 1u < width) {
+        uint16_t tl = (uint16_t)(h->chunk_id - width);
+        if ((uint32_t)tl + width + 1u < h->total_chunks) {
+            tl_list[nlist] = tl;
+            bit_list[nlist++] = 4u;
+        }
+    }
+    if (col > 0u && h->chunk_id + width < h->total_chunks) {
+        uint16_t tl = (uint16_t)(h->chunk_id - 1u);
+        if ((uint32_t)tl + width + 1u < h->total_chunks) {
+            tl_list[nlist] = tl;
+            bit_list[nlist++] = 2u;
+        }
+    }
+    if (row > 0u && col > 0u) {
+        uint16_t tl = (uint16_t)(h->chunk_id - width - 1u);
+        if ((uint32_t)tl + width + 1u < h->total_chunks) {
+            tl_list[nlist] = tl;
+            bit_list[nlist++] = 8u;
+        }
+    }
+
+    for (i = 0; i < nlist; i++) {
+        struct sppv2_window_slot *w = win_upsert(ctx, h->session_id, h->region_id, h->generation, tl_list[i]);
+        if (!w)
+            continue;
+        w->mask |= bit_list[i];
+        if (!w->complete && w->mask == 0x0fu) {
+            uint16_t tl = w->tl_chunk;
+            int ok0, ok1, ok2, ok3;
+            uint8_t v0 = tile_get_v0(ctx, h->session_id, h->region_id, h->generation, tl, &ok0);
+            uint8_t v1 = tile_get_v0(ctx, h->session_id, h->region_id, h->generation, (uint16_t)(tl + 1u), &ok1);
+            uint8_t v2 = tile_get_v0(ctx, h->session_id, h->region_id, h->generation, (uint16_t)(tl + width), &ok2);
+            uint8_t v3 = tile_get_v0(ctx, h->session_id, h->region_id, h->generation, (uint16_t)(tl + width + 1u), &ok3);
+            if (ok0 && ok1 && ok2 && ok3)
+                ctx->sppv2_sum_2x2 += (uint64_t)v0 + (uint64_t)v1 + (uint64_t)v2 + (uint64_t)v3;
+            ctx->sppv2_complete_2x2++;
+            w->complete = 1u;
+        }
+    }
+}
+
 static int run_loop(struct app_ctx *ctx)
 {
     struct pollfd pfd;
     uint64_t last_print = 0;
+
     pfd.fd = xsk_socket__fd(ctx->xsk);
     pfd.events = POLLIN;
 
@@ -235,8 +535,12 @@ static int run_loop(struct app_ctx *ctx)
         if (n == 0) {
             (void)poll(&pfd, 1, 1000);
         } else {
-            for (i = 0; i < n; i++)
+            for (i = 0; i < n; i++) {
+                uint8_t *pkt;
                 descs[i] = *xsk_ring_cons__rx_desc(&ctx->rx, idx_rx + i);
+                pkt = xsk_umem__get_data(ctx->umem_area, descs[i].addr);
+                sppv2_process_packet(ctx, pkt, descs[i].len);
+            }
             xsk_ring_cons__release(&ctx->rx, n);
 
             while (xsk_ring_prod__reserve(&ctx->fq, n, &idx_fq) != n)
@@ -252,8 +556,10 @@ static int run_loop(struct app_ctx *ctx)
             if (now != last_print) {
                 last_print = now;
                 if ((now % 2u) == 0u) {
-                    printf("afxdp if=%s q=%u pkts=%" PRIu64 "\n",
-                           ctx->ifname, ctx->queue_id, ctx->pkts);
+                    printf("afxdp if=%s q=%u pkts=%" PRIu64
+                           " sppv2_2x2=%" PRIu64 " sppv2_sum=%" PRIu64 "\n",
+                           ctx->ifname, ctx->queue_id, ctx->pkts,
+                           ctx->sppv2_complete_2x2, ctx->sppv2_sum_2x2);
                     fflush(stdout);
                 }
             }
@@ -284,13 +590,16 @@ int main(int argc, char **argv)
 
     init_defaults(&ctx);
     (void)bump_memlock_rlimit();
+
     if (parse_args(argc, argv, &ctx) != 0) {
         fprintf(stderr,
                 "usage: %s [--ifname eth1] [--queue 0] [--obj /tmp/vmmu_node2_xdp_kern.bpf.o] "
-                "[--ether-type 0x88B5] [--udp-port-a 9000] [--udp-port-b 9001]\n",
+                "[--ether-type 0x88B5] [--udp-port-a 9000] [--udp-port-b 9001] "
+                "[--sppv2-enable 1] [--sppv2-width-chunks 64]\n",
                 argv[0]);
         return 2;
     }
+
     if (setup_bpf(&ctx) != 0) {
         fprintf(stderr, "FAIL: setup_bpf\n");
         cleanup(&ctx);
@@ -301,6 +610,7 @@ int main(int argc, char **argv)
         cleanup(&ctx);
         return 4;
     }
+
     run_loop(&ctx);
     cleanup(&ctx);
     return 0;
