@@ -27,6 +27,15 @@ struct fc_runtime_dpdk_transport {
     uint64_t rx_pkts;
     uint64_t tx_drop;
     uint64_t rx_drop;
+    uint64_t rx_short_eth;
+    uint64_t rx_etype_mismatch;
+    uint64_t rx_len_mismatch;
+    uint64_t rx_magic_mismatch;
+    uint64_t rx_version_mismatch;
+    uint64_t rx_reqid_mismatch;
+    uint64_t rx_opcode_mismatch;
+    uint64_t rx_session_mismatch;
+    uint64_t rx_timeout;
 };
 
 /*

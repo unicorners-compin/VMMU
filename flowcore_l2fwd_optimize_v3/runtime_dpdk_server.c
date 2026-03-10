@@ -17,6 +17,18 @@ static volatile sig_atomic_t g_stop = 0;
 
 #define FC_EAL_ARGV_MAX 64
 
+static int obs_enabled(void)
+{
+    static int inited = 0;
+    static int enabled = 0;
+    if (!inited) {
+        const char *v = getenv("FC_RUNTIME_DPDK_OBS");
+        enabled = (v && v[0] != '\0') ? 1 : 0;
+        inited = 1;
+    }
+    return enabled;
+}
+
 static void on_sigint(int signo)
 {
     (void)signo;
@@ -134,6 +146,8 @@ int main(int argc, char **argv)
     struct rte_ether_addr dst_mac;
     struct rte_mbuf *pkts[32];
     uint64_t rx_ok = 0, tx_ok = 0, rx_drop = 0;
+    uint64_t rx_short_eth = 0, rx_etype_mismatch = 0, rx_len_mismatch = 0, rx_non_runtime = 0;
+    uint64_t tx_drop = 0;
     int err;
 
     (void)argc;
@@ -208,6 +222,7 @@ int main(int argc, char **argv)
 
             if (rte_pktmbuf_data_len(m) < sizeof(*eth)) {
                 rte_pktmbuf_free(m);
+                rx_short_eth++;
                 rx_drop++;
                 continue;
             }
@@ -215,16 +230,19 @@ int main(int argc, char **argv)
             eth = (struct rte_ether_hdr *)data;
             if (eth->ether_type != rte_cpu_to_be_16(ether_type)) {
                 rte_pktmbuf_free(m);
+                rx_etype_mismatch++;
                 continue;
             }
             plen = (uint16_t)(rte_pktmbuf_pkt_len(m) - sizeof(*eth));
             if (plen != FC_RUNTIME_PAYLOAD_LEN) {
                 rte_pktmbuf_free(m);
+                rx_len_mismatch++;
                 rx_drop++;
                 continue;
             }
             if (!fc_runtime_is_packet(data + sizeof(*eth), FC_RUNTIME_PAYLOAD_LEN)) {
                 rte_pktmbuf_free(m);
+                rx_non_runtime++;
                 rx_drop++;
                 continue;
             }
@@ -239,13 +257,20 @@ int main(int argc, char **argv)
                     tx_ok++;
                     continue;
                 }
+                tx_drop++;
             }
             rte_pktmbuf_free(m);
         }
     }
 
-    printf("runtime_dpdk_server stop rx_ok=%" PRIu64 " tx_ok=%" PRIu64 " rx_drop=%" PRIu64 "\n",
-           rx_ok, tx_ok, rx_drop);
+    printf("runtime_dpdk_server stop rx_ok=%" PRIu64 " tx_ok=%" PRIu64 " rx_drop=%" PRIu64
+           " tx_drop=%" PRIu64 "\n",
+           rx_ok, tx_ok, rx_drop, tx_drop);
+    if (obs_enabled()) {
+        printf("runtime_dpdk_server obs short_eth=%" PRIu64 " etype_mismatch=%" PRIu64
+               " len_mismatch=%" PRIu64 " non_runtime=%" PRIu64 "\n",
+               rx_short_eth, rx_etype_mismatch, rx_len_mismatch, rx_non_runtime);
+    }
     rte_eth_dev_stop(port);
     rte_eth_dev_close(port);
     fc_runtime_fini();

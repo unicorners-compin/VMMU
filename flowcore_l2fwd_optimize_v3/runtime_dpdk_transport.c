@@ -1,4 +1,6 @@
 #include <string.h>
+#include <stdio.h>
+#include <inttypes.h>
 
 #include <rte_byteorder.h>
 #include <rte_cycles.h>
@@ -12,6 +14,32 @@ static uint16_t transport_rx_burst_size(const struct fc_runtime_dpdk_transport *
     if (!t || t->cfg.rx_burst_size == 0)
         return 32;
     return t->cfg.rx_burst_size;
+}
+
+static int obs_enabled(void)
+{
+    static int inited = 0;
+    static int enabled = 0;
+    if (!inited) {
+        const char *v = getenv("FC_RUNTIME_DPDK_OBS");
+        enabled = (v && v[0] != '\0') ? 1 : 0;
+        inited = 1;
+    }
+    return enabled;
+}
+
+static void obs_log_mismatch(const char *tag,
+                             const struct fc_runtime_hdr *exp,
+                             const struct fc_runtime_hdr *got)
+{
+    if (!obs_enabled() || !exp || !got)
+        return;
+    fprintf(stderr,
+            "[dpdk-obs] %s exp(req=%u op=%u sess=%u magic=0x%08x ver=%u) "
+            "got(req=%u op=%u sess=%u magic=0x%08x ver=%u)\n",
+            tag,
+            exp->req_id, exp->opcode, exp->session_id, exp->magic, exp->version,
+            got->req_id, got->opcode, got->session_id, got->magic, got->version);
 }
 
 int fc_runtime_dpdk_transport_init(struct fc_runtime_dpdk_transport *t,
@@ -120,6 +148,7 @@ int fc_runtime_dpdk_exchange(const uint8_t *tx_payload,
 
                 if (rte_pktmbuf_data_len(m) < sizeof(struct rte_ether_hdr)) {
                     rte_pktmbuf_free(m);
+                    t->rx_short_eth++;
                     t->rx_drop++;
                     continue;
                 }
@@ -127,20 +156,48 @@ int fc_runtime_dpdk_exchange(const uint8_t *tx_payload,
                 eth = (const struct rte_ether_hdr *)data;
                 if (eth->ether_type != rte_cpu_to_be_16(t->cfg.ether_type)) {
                     rte_pktmbuf_free(m);
+                    t->rx_etype_mismatch++;
                     continue;
                 }
                 plen = (uint16_t)(rte_pktmbuf_pkt_len(m) - sizeof(struct rte_ether_hdr));
                 if (plen != FC_RUNTIME_PAYLOAD_LEN) {
                     rte_pktmbuf_free(m);
+                    t->rx_len_mismatch++;
                     t->rx_drop++;
                     continue;
                 }
                 rh = (const struct fc_runtime_hdr *)(data + sizeof(*eth));
-                if (rh->magic != expect_h->magic ||
-                    rh->version != expect_h->version ||
-                    rh->req_id != expect_h->req_id ||
-                    rh->opcode != expect_h->opcode ||
-                    rh->session_id != expect_h->session_id) {
+                if (rh->magic != expect_h->magic) {
+                    t->rx_magic_mismatch++;
+                    obs_log_mismatch("magic_mismatch", expect_h, rh);
+                    rte_pktmbuf_free(m);
+                    t->rx_drop++;
+                    continue;
+                }
+                if (rh->version != expect_h->version) {
+                    t->rx_version_mismatch++;
+                    obs_log_mismatch("version_mismatch", expect_h, rh);
+                    rte_pktmbuf_free(m);
+                    t->rx_drop++;
+                    continue;
+                }
+                if (rh->req_id != expect_h->req_id) {
+                    t->rx_reqid_mismatch++;
+                    obs_log_mismatch("reqid_mismatch", expect_h, rh);
+                    rte_pktmbuf_free(m);
+                    t->rx_drop++;
+                    continue;
+                }
+                if (rh->opcode != expect_h->opcode) {
+                    t->rx_opcode_mismatch++;
+                    obs_log_mismatch("opcode_mismatch", expect_h, rh);
+                    rte_pktmbuf_free(m);
+                    t->rx_drop++;
+                    continue;
+                }
+                if (rh->session_id != expect_h->session_id) {
+                    t->rx_session_mismatch++;
+                    obs_log_mismatch("session_mismatch", expect_h, rh);
                     rte_pktmbuf_free(m);
                     t->rx_drop++;
                     continue;
@@ -161,5 +218,17 @@ int fc_runtime_dpdk_exchange(const uint8_t *tx_payload,
             break;
     }
 
+    t->rx_timeout++;
+    if (obs_enabled()) {
+        fprintf(stderr,
+                "[dpdk-obs] timeout req=%u op=%u sess=%u stats{drop=%" PRIu64
+                ",short=%" PRIu64 ",etype=%" PRIu64 ",len=%" PRIu64
+                ",magic=%" PRIu64 ",ver=%" PRIu64 ",req=%" PRIu64
+                ",op=%" PRIu64 ",sess=%" PRIu64 ",timeout=%" PRIu64 "}\n",
+                expect_h->req_id, expect_h->opcode, expect_h->session_id,
+                t->rx_drop, t->rx_short_eth, t->rx_etype_mismatch, t->rx_len_mismatch,
+                t->rx_magic_mismatch, t->rx_version_mismatch, t->rx_reqid_mismatch,
+                t->rx_opcode_mismatch, t->rx_session_mismatch, t->rx_timeout);
+    }
     return -2;
 }
